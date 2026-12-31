@@ -1,0 +1,7 @@
+target_compile_definitions(gpui PUBLIC GPUI_HAS_HEADLESS=1)
+target_include_directories(gpui PRIVATE src/platform/headless)
+target_sources(gpui PRIVATE src/platform/headless/backend.cpp src/platform/headless/desktop.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+ target_compile_options(gpui PUBLIC -pthread)
+ target_link_libraries(gpui PUBLIC -pthread)
+endif()

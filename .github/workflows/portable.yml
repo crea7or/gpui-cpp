@@ -1,0 +1,20 @@
+name: Portable backend
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  headless:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build/headless -DGPUI_BACKEND=HEADLESS -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug
+      - run: cmake --build build/headless --parallel 3
+      - run: ctest --test-dir build/headless --parallel 2 --output-on-failure --no-tests=error
+      - run: build/headless/portable
+      - run: cmake --install build/headless --prefix "$PWD/build/sdk"
+      - run: cmake -S tests/consumer -B build/consumer -DCMAKE_PREFIX_PATH="$PWD/build/sdk" -DCMAKE_BUILD_TYPE=Debug
+      - run: cmake --build build/consumer && build/consumer/consumer

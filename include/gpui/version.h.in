@@ -1,0 +1,11 @@
+#pragma once
+#include <string_view>
+
+namespace gpui {
+inline constexpr std::string_view version = "@gpui_semver@";
+inline constexpr int version_major = @PROJECT_VERSION_MAJOR@;
+inline constexpr int version_minor = @PROJECT_VERSION_MINOR@;
+inline constexpr int version_patch = @PROJECT_VERSION_PATCH@;
+inline constexpr std::string_view version_prerelease = "@GPUI_PRERELEASE@";
+inline constexpr std::string_view version_build_metadata = "@GPUI_BUILD_METADATA@";
+}  // namespace gpui

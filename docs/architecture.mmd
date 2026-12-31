@@ -1,0 +1,93 @@
+---
+title: gpui-cpp · From input to pixels
+config:
+  flowchart:
+    curve: linear
+    nodeSpacing: 24
+    rankSpacing: 36
+---
+flowchart TB
+    %% Solid arrows carry work or results. Dotted arrows show reuse or feedback.
+    %% Cylinders are retained state. Amber blocks perform calculations.
+    %% include/gpui/frame.h, src/core/ui.cpp, src/platform/{windows,headless}
+    subgraph Host["1 · Application and frame scheduling"]
+        direction TB
+        Events["Win32 messages or<br/>headless event queue"] --> Dispatch["Window.dispatch<br/>Hit test, focus, keys"]
+        Dispatch --> Model["View callbacks and App<br/>Entity updates"]
+        Model --> Demand["Request a frame"]
+        Tick["Animation, resize<br/>or queued work"] --> Demand
+        Demand --> Frame["Frame.present<br/>Check surface and scale<br/>Subtract safe and keyboard insets"]
+    end
+
+    %% include/gpui/{application,scene_cache,layout_cache,text}.h
+    %% src/layout/layout.cpp, src/platform/windows/{directwrite,images}.cpp
+    subgraph Compose["2 · View.render builds a Scene in logical units"]
+        direction TB
+        View["View receives content size and focus"] --> Build["Compose elements"]
+        View -. optional lookup .-> Retained[("SceneCache · mount and context<br/>Weak entity revisions, including<br/>nested cached views")]
+        Retained -->|hit| Snapshot["Copy snapshot or reuse caller storage<br/>Apply opacity only when needed"]
+        Snapshot --> Scene
+        Retained -->|miss or invalidation| Build
+        Build --> Bounds["Use supplied bounds"]
+        Build --> Layout["Layout.compute<br/>Measure and arrange flex or grid"]
+        Build --> List["ListViewport.prepaint<br/>Scroll offset and visible rows"]
+        Build --> Assets["Decode images or rasterize SVG"]
+        Build --> Text["TextSystem<br/>Shape, wrap and measure<br/>DirectWrite on Windows"]
+        Text -->|metrics| Layout
+        Text -. reuse .-> Metrics[("Optional LayoutCache<br/>DirectText plain text generations")]
+        List -. reuse .-> Rows[("VirtualList · measured widths<br/>RowOffsets · shared shift and<br/>block corrections for distant updates")]
+        Assets -. optional .-> Images[("ImageCache<br/>Decoded images")]
+        Bounds & Layout & List & Assets --> Scene["Scene.nodes in paint order<br/>IDs, bounds, clips, text, images and styles"]
+        Scene --> Prepare["Scene.prepare and Window.refine<br/>Expand children, normalize whitespace,<br/>offset bounds and validate parents<br/>Reuse ID index for hover and commit"]
+    end
+
+    Frame --> View
+    Prepare --> Draw["Renderer.draw · Scene and pixel scale"]
+    Draw -->|headless| Record["Recorder / RecordingRenderer<br/>Record scene without rasterization"]
+
+    %% src/renderer/d3d11/device.h, batch.hlsl, flat.hlsl and quad.hlsl
+    subgraph GPU["3 · Windows D3D11 target · hardware or WARP"]
+        direction TB
+        Begin["Bind target, clear and set viewport"] --> Cull["Scale to pixels, intersect clips<br/>and cull invisible geometry"]
+        Cull --> Warm["Preload visible labels within atlas dimensions"]
+        Warm --> Lookup{"Matching label tile?"}
+        Lookup -->|miss| Raster["DirectWrite layout and Direct2D rasterization"]
+        Raster -. reuse .-> Scratch[("Upload surface<br/>and brush")]
+        Raster --> Atlas[("Label atlas and page generations<br/>Large labels within budget")]
+        Lookup -->|hit| Atlas
+        Raster -->|over budget| Temporary["Draw-local texture"]
+        Temporary --> Quad
+        Atlas --> Prepared["Reuse clip and tile if page generation matches"]
+        Prepared --> Walk["Visit elements in order<br/>Resolve textures and scissor rectangles"]
+        Warm -->|no labels| Walk
+        Walk -. image lookup or upload .-> Sprites[("Sprite textures by last frame used<br/>Count and byte limits")]
+        Walk -->|hardware, simple fills or cached labels| Batch["batch.hlsl · DrawInstanced<br/>Up to 128 items, one clip, two atlas pages"]
+        Walk -->|complex paint or batch miss| Quad["quad.hlsl · Draw<br/>Images, labels, gradients,<br/>borders and shadows"]
+        Walk -->|simple WARP quads| Flat["flat.hlsl · Draw<br/>ClearView for eligible opaque fills"]
+        Batch & Quad & Flat --> Blend["Blend in scene order<br/>Flush batches before changing or replacing tiles"]
+        Blend --> Swap["Window target<br/>DXGI swap chain Present"]
+        Blend --> Offscreen["Offscreen target<br/>Rendered texture"]
+    end
+    Draw -->|Windows| Begin
+
+    %% src/renderer/d3d11/session.cpp and include/gpui/frame.h
+    Offscreen -->|D3D11Renderer| Copy["CopyResource and Map<br/>Copy rows using the mapped pitch"]
+    Offscreen -->|NativeCapture| Native["NativeCapture staging surface<br/>Map and convert BGRA to RGBA"]
+    Native --> RGBA["Caller-owned RGBA pixels"]
+    Offscreen -. same device resize .-> Reuse["Replace surfaces, keep atlas and sprites"]
+    Reuse -. trim or recovery .-> Trim["Release reconstructible target caches"]
+    Copy -. reuse up to 32 MiB per target .-> Staging[("Readback staging texture<br/>Release on resize, trim or recovery")]
+    Copy --> Pixels["BGRA snapshot or<br/>render_into caller buffer"]
+    Swap -->|device loss| Retry["Recreate device and retry<br/>Automatic mode may fall back to WARP"]
+    Retry -.-> Again["Retry Frame.present"]
+    Record & Swap & Offscreen --> Commit["After a successful draw in Frame.present<br/>Window.commit publishes the input tree<br/>then next-frame callbacks run"]
+    Commit -.-> Next["Window.dispatch uses the new tree<br/>on the next input event"]
+
+    classDef state fill:#d7f5ed,stroke:#117567,color:#113f38
+    classDef math fill:#fff0cc,stroke:#ac7115,color:#563500
+    classDef drawer fill:#e9e2ff,stroke:#7053b5,color:#39226d
+    classDef main fill:#dcecff,stroke:#3268aa,color:#143962
+    class Retained,Metrics,Rows,Images,Scratch,Atlas,Sprites,Staging state
+    class Frame,Layout,List,Text,Prepare,Cull,Copy,Native,Prepared math
+    class Batch,Quad,Flat,Raster,Record drawer
+    class View,Scene,Draw,Commit,Pixels,RGBA,Swap,Offscreen main

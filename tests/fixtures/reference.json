@@ -1,0 +1,110 @@
+{
+  "format": 1,
+  "revision": "b3503fcd910f715554969a4750b737d0d81e1654",
+  "units": "logical pixels",
+  "font": {
+    "name": "Segoe UI",
+    "sha256": "704EADA12961A27FD271F7D3B09E2066520E758390C1776744EFF430FEE30F6E",
+    "usedBy": "gpui-cpp Windows glyph smoke only"
+  },
+  "fixtures": [
+    {
+      "source": "GPUI TestApp",
+      "input": "clicks.txt",
+      "clock": "run_until_parked after each pair",
+      "seed": 0,
+      "scale": null,
+      "constraints": null,
+      "expected": {
+        "bounds": {
+          "target": [
+            8,
+            8,
+            64,
+            40
+          ]
+        },
+        "focus": null,
+        "semantics": null,
+        "effects": "column 6 cumulative count",
+        "screenshot": null
+      }
+    },
+    {
+      "source": "GPUI D3D11HeadlessRenderer",
+      "input": [],
+      "clock": "run_until_parked before capture",
+      "seed": 0,
+      "scale": 2,
+      "constraints": [
+        128,
+        64
+      ],
+      "expected": {
+        "bounds": {
+          "target": [
+            8,
+            8,
+            64,
+            40
+          ],
+          "overlay": [
+            48,
+            24,
+            48,
+            32
+          ],
+          "clip": [
+            48,
+            24,
+            32,
+            24
+          ]
+        },
+        "focus": null,
+        "semantics": null,
+        "effects": null,
+        "screenshot": {
+          "file": "overlap.bgra",
+          "order": "BGRA8 top-down",
+          "dimensions": [
+            256,
+            128
+          ],
+          "maxChannelError": 1,
+          "sha256": "C9DA25424C64A331763FFBBC75C5C9235B660D1F967EB644282506C9174A1269"
+        }
+      }
+    },
+    {
+      "source": "Taffy 0.16.1",
+      "input": "layout.txt",
+      "clock": null,
+      "scale": 1,
+      "constraints": "column 2 width",
+      "expected": {
+        "bounds": "three xyw tuples from column 3",
+        "tolerance": 0.001,
+        "focus": null,
+        "semantics": null,
+        "effects": null,
+        "screenshot": null
+      }
+    },
+    {
+      "source": "Taffy 0.16.1",
+      "input": "nested.txt",
+      "clock": null,
+      "scale": "column 3 measurement scale",
+      "constraints": "column 1 width",
+      "expected": {
+        "bounds": "six xywh tuples from column 4",
+        "tolerance": 0.001,
+        "focus": null,
+        "semantics": null,
+        "effects": null,
+        "screenshot": null
+      }
+    }
+  ]
+}

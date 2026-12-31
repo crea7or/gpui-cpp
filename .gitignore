@@ -1,0 +1,48 @@
+# GPUI build trees and local CMake configurations
+/build/
+/build-*/
+/out/
+cmake-build-*/
+CMakeUserPresets.json
+/plans/
+/internal/
+/benchmarks/rust/target/
+
+# In-source CMake, CTest and Ninja output
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+install_manifest.txt
+CTestTestfile.cmake
+DartConfiguration.tcl
+Testing/Temporary/
+compile_commands.json
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
+
+# Visual Studio and compiler output
+.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+*.obj
+*.o
+*.pch
+*.pdb
+*.ilk
+*.idb
+*.exp
+*.lib
+*.dll
+*.exe
+*.tlog
+
+# Local tooling and OS caches
+__pycache__/
+*.py[cod]
+.cache/clangd/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,18 @@
+name: Track GPUI test changes
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '20 7 * * 1'
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read upstream tests without compiling upstream code
+        run: git clone --depth 1 https://github.com/zed-industries/gpui.git build/upstream
+      - name: Compare sources and numbered C++ ports
+        run: python3 tools/upstream-tests.py build/upstream

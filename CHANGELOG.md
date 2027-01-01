@@ -1,7 +1,39 @@
 # gpui-cpp releases
 
-## Unreleased
+## 0.0.2 (unreleased)
 
+Not binary compatible with 0.0.1. Rebuild the library and its consumers, and
+request this version in `find_package(gpui 0.0.2 CONFIG REQUIRED)`.
+
+- CMake now accepts only the exact package version requested, because patch
+  releases of this preview are not binary compatible.
+- A project that embeds gpui-cpp with `add_subdirectory` or `FetchContent` gets
+  the library alone. Set `GPUI_BUILD_EXAMPLES`, `GPUI_BUILD_TESTS` or
+  `GPUI_WARNINGS_AS_ERRORS` to ON to restore the previous behavior.
+- Dropping a file whose name is not valid UTF-16 no longer ends the
+  application. The host skips that file and delivers the others.
+- Reading the clipboard no longer throws on malformed text or file names.
+  Invalid characters in text become U+FFFD and unusable paths are omitted.
+- Cancelling a Windows HTTP request returns without waiting for the server.
+  `HttpRequest::timeout` now bounds the whole request. By default a request
+  fails after 5 seconds without progress or 60 seconds in total. Set `limit` and
+  the new `deadline` field to change them separately.
+- `UniformRows` and `ListViewport` now place a requested row by the same rules.
+  `ListViewport::scroll_to_item` and `scroll_to_top_of_item` leave a row that is
+  already visible where it is; use `scroll_to_item_strict` to move it anyway. An
+  offset keeps the row clear of the edge it aligns to, where an `end` or
+  `nearest` request could previously scroll it out of view.
+- `TreeTable` draws only the rows in view and limits the offset to its rows. To
+  keep that list current, `roots` and `collapsed` are now read through methods.
+  Replace `table.roots = nodes` with `table.set_roots(nodes)`, in-place edits
+  with `update_roots` and changes to `collapsed` with `toggle` or
+  `set_collapsed`.
+- Add `Element::translate` and `Scene::translate`, which move bounds and clips.
+- Windows accessibility providers report `E_POINTER` for every missing result
+  pointer and clear the result when the element is gone.
+- Windows HTTP requests share one session for each proxy setting, so a request no
+  longer leaves a system handle open. GET requests can reuse a connection.
+- Read SVG numbers the same way under every application locale.
 - Preserve a nested loader's published value in `WrapCache` and live image in
   `FrameImages`. An outer load that tries to publish the same key now throws
   `std::logic_error`. Loads for other keys remain valid. Rebuild consumers

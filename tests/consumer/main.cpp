@@ -32,7 +32,9 @@ static BOOL CALLBACK closeHost(HWND hwnd, LPARAM found) {
   return FALSE;
 }
 #endif
-int main() {
+int main(int argc, char** argv) {
+  // Machines without a GPU can check the software renderer alone.
+  [[maybe_unused]] const bool softwareOnly = argc > 1 && std::string_view(argv[1]) == "--warp";
   auto caps = gpui::platform_capabilities();
 #ifdef GPUI_HAS_HEADLESS
   auto renderer = gpui::create_renderer(16, 16);
@@ -107,6 +109,8 @@ int main() {
     return 9;
 #ifdef GPUI_HAS_WINDOWS
   for (auto mode : {gpui::Mode::hardware, gpui::Mode::warp}) {
+    if (softwareOnly && mode == gpui::Mode::hardware)
+      continue;
     gpui::App app;
     auto view = std::make_shared<Demo>();
     app.defer([] {

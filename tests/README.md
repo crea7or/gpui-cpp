@@ -9,6 +9,7 @@ Run the commands below from the repository root in an x64 Visual Studio develope
 | [fixtures](fixtures) | Recorded input traces, layout expectations, image pixels and their source manifest |
 | [windows](windows) | Rendering, text, native controls, accessibility, host and desktop services |
 | [consumer](consumer) | Standalone application built against an installed CMake package |
+| [embed](embed) | Parent project that embeds the source tree with `add_subdirectory` |
 | [g4](g4/README.md) | Numbered behavior tests adapted from upstream GPUI |
 
 ## Portable tests
@@ -37,7 +38,9 @@ The `gallery_checks` and `task_checks` targets exercise the same views as the [p
 
 Visible desktop tests are opt-in. Configure with `-DGPUI_DESKTOP_TESTS=ON` only on a suitable interactive desktop. They can open windows and dialogs and exercise system services. Use a disposable session for clipboard and other system integration probes. Keep manual observations separate from automated results.
 
-Set `GPUI_ISOLATED_DESKTOP_TESTS=ON` to add `services-isolated`. It needs
+Set `GPUI_ISOLATED_DESKTOP_TESTS=ON` to add `services-isolated` and
+`malformed-clipboard`. The latter writes to the clipboard of a private window
+station, never to yours. `services-isolated` needs
 permission to create a separate Win32 desktop. The test checks activation,
 window placement, cursor changes and attention requests without switching the
 interactive desktop.

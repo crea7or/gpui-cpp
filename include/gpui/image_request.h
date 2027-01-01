@@ -5,6 +5,7 @@ struct ImageRequest {
   static constexpr unsigned httpOk = 200;
   static constexpr size_t statusPreviewBytes = 256;
   static constexpr int timeoutMs = 5000;
+  static constexpr int deadlineMs = 60000;
   static constexpr size_t maxBytes = 16 * 1024 * 1024;
   static void check_size(uint64_t n) {
     if (n > maxBytes)

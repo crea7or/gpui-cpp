@@ -553,14 +553,7 @@ class AnyElement {
     if (!tree)
       request_layout();
     auto next = tree->compose(size.width, size.height);
-    for (auto& n : next.nodes) {
-      n.bounds.x += origin.x;
-      n.bounds.y += origin.y;
-      if (n.clip) {
-        n.clip->x += origin.x;
-        n.clip->y += origin.y;
-      }
-    }
+    next.translate(origin);
     output = std::move(next);
   }
   void prepaint_as_root(Size size) { prepaint_at({}, size); }

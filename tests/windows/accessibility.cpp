@@ -172,6 +172,13 @@ void stale(HWND hwnd) {
   CHECK(SUCCEEDED(SafeArrayGetElement(boxes, &index, &width)) && width == 20);
   SafeArrayDestroy(boxes);
   CHECK(SUCCEEDED(range->Select()));
+  // A missing result pointer is an error, not a crash.
+  CHECK(field->get_Value(static_cast<BSTR*>(nullptr)) == E_POINTER && field->get_DocumentRange(nullptr) == E_POINTER);
+  CHECK(field->GetPropertyValue(UIA_NamePropertyId, nullptr) == E_POINTER && field->Navigate({}, nullptr) == E_POINTER);
+  CHECK(root->get_VerticalScrollPercent(nullptr) == E_POINTER && root->GetFocus(nullptr) == E_POINTER);
+  CHECK(root->get_BoundingRectangle(nullptr) == E_POINTER && root->get_HorizontalViewSize(nullptr) == E_POINTER);
+  CHECK(range->GetText(-1, nullptr) == E_POINTER && range->Clone(nullptr) == E_POINTER);
+  CHECK(range->Move(TextUnit_Character, 1, nullptr) == E_POINTER && range->GetChildren(nullptr) == E_POINTER);
   edit.value = L"🚀b";
   tree->publish(hwnd, {window, edit});
   CHECK(!tree->pop() && range->Select() == HRESULT(UIA_E_ELEMENTNOTAVAILABLE));
@@ -242,8 +249,12 @@ void stale(HWND hwnd) {
   CHECK(SUCCEEDED(range->GetText(-1, &clipped)) && std::wstring_view(clipped) == L"cd");
   SysFreeString(clipped);
   tree->close();
-  UiaRect rect{};
+  UiaRect rect{1, 2, 3, 4};
   CHECK(root->get_BoundingRectangle(&rect) == HRESULT(UIA_E_ELEMENTNOTAVAILABLE));
+  CHECK(!rect.left && !rect.top && !rect.width && !rect.height);
+  double percent = 7;
+  CHECK(root->get_VerticalScrollPercent(&percent) == HRESULT(UIA_E_ELEMENTNOTAVAILABLE) && !percent);
+  CHECK(root->Scroll(ScrollAmount_NoAmount, ScrollAmount_SmallIncrement) == HRESULT(UIA_E_ELEMENTNOTAVAILABLE));
 }
 void client(HWND hwnd, bool visible) {
   ComPtr<IUIAutomation> automation;

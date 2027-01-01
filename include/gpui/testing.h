@@ -1062,14 +1062,7 @@ inline TestAppContext TestAppContext::new_app() const {
 }
 inline Scene draw_element_for_test(Layout layout, Point origin, Size available) {
   Scene scene = layout.compose(available.width, available.height);
-  for (auto& item : scene.nodes) {
-    item.bounds.x += origin.x;
-    item.bounds.y += origin.y;
-    if (item.clip) {
-      item.clip->x += origin.x;
-      item.clip->y += origin.y;
-    }
-  }
+  scene.translate(origin);
   scene.prepare();
   return scene;
 }

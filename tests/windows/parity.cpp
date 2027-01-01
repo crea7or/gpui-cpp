@@ -506,7 +506,7 @@ void visual_math() {
 void controls() {
   TreeTable table;
   table.widths = {140, 80};
-  table.roots = {{1, {"parent", "root"}, {{2, {"branch", "child"}, {{3, {"leaf", "value"}}}}}}};
+  table.set_roots({{1, {"parent", "root"}, {{2, {"branch", "child"}, {{3, {"leaf", "value"}}}}}}});
   table.resize(1, 115);
   auto rendered = table.render({0, 0, 400, 120}, 30);
   expect(rendered.nodes.size() == 6 && rendered.nodes[4].bounds.x == 32 && rendered.nodes.back().bounds.w == 115,

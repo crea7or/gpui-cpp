@@ -36,6 +36,7 @@
 
 #include "accessibility.h"
 #include "commands.h"
+#include "unicode.h"
 #include "../../core/keys.h"
 #include "../../timing.h"
 #include "windows_services.h"
@@ -628,9 +629,12 @@ struct Native {
       DestroyWindow(hwnd);
       return;
     }
-    if (selected)
-      queuePaths(hwnd, {win_graphics::utf8(path.c_str())});
-    else if (auto error = CommDlgExtendedError())
+    if (selected) {
+      if (auto name = win_unicode::path(path.c_str()))
+        queuePaths(hwnd, {std::move(*name)});
+      else
+        std::cerr << "Skipped a file name with invalid UTF-16\n";
+    } else if (auto error = CommDlgExtendedError())
       std::cerr << "Open dialog failed " << error << "\n";
   }
   static bool windows_down() { return ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & keyDownMask) != 0; }
@@ -1599,8 +1603,12 @@ struct Native {
         for (UINT i = 0; i < count; ++i) {
           UINT length = DragQueryFileW(drop, i, nullptr, 0);
           std::wstring path(length + 1, 0);
-          if (length && DragQueryFileW(drop, i, path.data(), length + 1) == length)
-            paths.push_back(win_graphics::utf8({path.data(), length}));
+          if (!length || DragQueryFileW(drop, i, path.data(), length + 1) != length)
+            continue;
+          if (auto name = win_unicode::path({path.data(), length}))
+            paths.push_back(std::move(*name));
+          else
+            std::cerr << "Skipped a file name with invalid UTF-16\n";
         }
         // Outside the client area the point is in screen coordinates.
         POINT point{};

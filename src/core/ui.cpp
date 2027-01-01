@@ -839,24 +839,44 @@ bool VirtualList::restore(Id key, float within, float viewport) {
   constrain(viewport);
   return true;
 }
+namespace {
+// Where a viewport of the given extent scrolls to show [start, end) with an
+// inset on the aligned side. Unless strict, a fully visible span stays put.
+double aligned_scroll(double start,
+                      double end,
+                      double scroll,
+                      double extent,
+                      VirtualList::Align align,
+                      double inset = 0,
+                      bool strict = true) {
+  using Align = VirtualList::Align;
+  const double top = align == Align::end ? 0 : inset;
+  const double bottom = align == Align::end ? extent - inset : extent;
+  // A negative inset moves the target, but does not widen the visible area.
+  if (!strict && start >= scroll + std::max(0., top) && end <= scroll + std::min(extent, bottom))
+    return scroll;
+  switch (align) {
+    case Align::start:
+      return start - top;
+    case Align::center:
+      return (start + end - top - bottom) / 2;
+    case Align::end:
+      return end - bottom;
+    case Align::nearest:
+      break;
+  }
+  // The start wins when the span does not fit.
+  return std::min(start - top, std::max(scroll, end - bottom));
+}
+}  // namespace
 void VirtualList::seek(size_t i, float viewport, Align align) {
   if (i >= keys.size())
     return;
-  if (align == Align::nearest) {
-    reveal(i, viewport);
-    return;
-  }
-  float factor = align == Align::center ? .5f : align == Align::end ? 1.f : 0;
-  scroll = rows.offsets[i] + factor * (rows.offsets[i + 1] - rows.offsets[i] - viewport);
+  scroll = float(aligned_scroll(rows.offsets[i], rows.offsets[i + 1], scroll, viewport, align));
   constrain(viewport);
 }
 void VirtualList::reveal(size_t i, float viewport) {
-  if (i >= keys.size())
-    return;
-  if (rows.offsets[i + 1] > scroll + viewport)
-    scroll = rows.offsets[i + 1] - viewport;
-  scroll = std::min(scroll, rows.offsets[i]);
-  constrain(viewport);
+  seek(i, viewport, Align::nearest);
 }
 std::pair<size_t, size_t> VirtualList::visible(float viewport) const {
   auto first = rows.first(scroll);
@@ -869,39 +889,13 @@ void UniformRows::apply_pending_scroll() {
   auto request = std::exchange(pending, {});
   if (!request || !count)
     return;
-  using Align = VirtualList::Align;
   auto [index, align, rows, strict] = *request;
   if (index == SIZE_MAX)
     index = count - 1;
   else if (inverted)
     index = count - 1 - std::min(count - 1, index);
   const double start = double(index) * stride;
-  const double end = start + stride;
-  const double padding = double(rows) * stride;
-  const double top = align == Align::end ? 0 : padding;
-  const double bottom = align == Align::end ? extent - padding : extent;
-  const bool above = start<offset + top, below = end> offset + bottom;
-  if (!strict && !above && !below)
-    return;
-  if (align == Align::nearest) {
-    if (above)
-      align = Align::start;
-    else if (below)
-      align = Align::end;
-  }
-  switch (align) {
-    case Align::start:
-      set(start - top);
-      break;
-    case Align::end:
-      set(end - bottom);
-      break;
-    case Align::center:
-      set(start + stride / 2 - (top + (bottom - top) / 2));
-      break;
-    case Align::nearest:
-      break;
-  }
+  set(aligned_scroll(start, start + stride, offset, extent, align, double(rows) * stride, strict));
 }
 void UniformRows::seek(size_t i, VirtualList::Align align, size_t reserve) {
   if (i >= count)
@@ -909,20 +903,7 @@ void UniformRows::seek(size_t i, VirtualList::Align align, size_t reserve) {
   if (inverted)
     i = count - 1 - i;
   double start = double(i) * stride, end = double(i + 1 + std::min(reserve, count - i - 1)) * stride;
-  switch (align) {
-    case VirtualList::Align::nearest:
-      set(std::min(start, std::max(offset, end - extent)));
-      break;
-    case VirtualList::Align::start:
-      set(start);
-      break;
-    case VirtualList::Align::center:
-      set((start + end - extent) / 2);
-      break;
-    case VirtualList::Align::end:
-      set(end - extent);
-      break;
-  }
+  set(aligned_scroll(start, end, offset, extent, align));
 }
 std::vector<std::pair<size_t, float>> UniformRows::visible() const {
   std::vector<std::pair<size_t, float>> result;
@@ -997,6 +978,7 @@ std::vector<ListViewport::Item> ListViewport::arrange(Rect v,
     if (it != list.keys.end())
       target = it - list.keys.begin();
   }
+  bool strict = pendingStrict;
   // Each repeat measures at least one previously unknown item. A shorter row
   // can expose more items, and a deferred seek can move after measurement.
   for (;;) {
@@ -1004,17 +986,15 @@ std::vector<ListViewport::Item> ListViewport::arrange(Rect v,
       if (revealChild && revealChild->key == pending->first) {
         auto y = list.rows.offsets[*target], end = list.rows.offsets[*target + 1];
         auto first = std::min(y + revealChild->top, end), last = std::min(y + revealChild->bottom, end);
-        list.scroll = std::min(first, std::max(list.scroll, last - v.h));
-        list.constrain(v.h);
+        list.scroll = float(aligned_scroll(first, last, list.scroll, v.h, VirtualList::Align::nearest));
       } else {
-        auto align = pending->second;
-        bool visible = list.rows.offsets[*target] >= list.scroll && list.rows.offsets[*target + 1] <= list.scroll + v.h;
-        if (pendingStrict || !visible || pendingOffset == 0) {
-          list.seek(*target, v.h, align);
-          list.scroll -= pendingOffset;
-          list.constrain(v.h);
-        }
+        float start = list.rows.offsets[*target], end = list.rows.offsets[*target + 1];
+        // Once the row had to move, keep aligning it while rows are measured.
+        float next = float(aligned_scroll(start, end, list.scroll, v.h, pending->second, pendingOffset, strict));
+        strict = strict || next != list.scroll;
+        list.scroll = next;
       }
+      list.constrain(v.h);
     }
     if (!measure)
       break;

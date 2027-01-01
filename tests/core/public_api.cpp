@@ -1825,6 +1825,139 @@ void fixture_contracts() {
   check(a.run_frame() == 1 && w->simulate_close() && !w->is_open(), "restore and close");
   w->simulate_active_status_change(false);
 }
+// Both list models place a requested row by the same rules.
+void row_alignment() {
+  using Align = VirtualList::Align;
+  constexpr float height = 20, extent = 100;
+  auto place = [&](float from, size_t row, Align align, size_t inset, bool strict) {
+    UniformRows uniform(100, height, extent);
+    uniform.set(from);
+    ListViewport list;
+    list.uniform(100, height, extent);
+    list.arrange({0, 0, 100, extent});
+    list.scroll_to(from, extent);
+    if (strict)
+      uniform.scroll_to_item_strict_with_offset(row, align, inset);
+    else
+      uniform.scroll_to_item_with_offset(row, align, inset);
+    list.scroll_to_item(row, align, float(inset) * height, strict);
+    uniform.apply_pending_scroll();
+    list.arrange({0, 0, 100, extent});
+    check(uniform.position() == list.list.scroll, "list models disagree");
+    return list.list.scroll;
+  };
+  for (auto align : {Align::nearest, Align::start, Align::center, Align::end})
+    for (size_t inset : {0u, 1u, 2u})
+      for (bool strict : {false, true})
+        for (size_t row = 0; row < 30; ++row)
+          for (float from : {0.f, 190.f, 200.f, 1900.f})
+            place(from, row, align, inset, strict);
+  for (auto align : {Align::nearest, Align::start, Align::center, Align::end})
+    check(place(200, 12, align, 0, false) == 200, "visible row stays");
+  check(place(200, 12, Align::start, 0, true) == 240, "strict request moves a visible row");
+  // An inset keeps the row in view, clear of the aligned edge.
+  check(place(0, 12, Align::end, 1, false) == 180, "end inset");
+  check(place(0, 12, Align::nearest, 1, false) == 160, "nearest inset");
+
+  // Measuring rows after the move must not leave the target misaligned.
+  auto measured = [](Id key, float) {
+    return Rect{0, 0, 100, key % 2 ? 50.f : 30.f};
+  };
+  for (auto align : {Align::start, Align::center, Align::end}) {
+    ListViewport list;
+    list.uniform(40, 20, 200);
+    list.scroll_to_item(25, align);
+    list.arrange({0, 0, 100, 200}, measured);
+    auto row = *list.bounds_for_item(25);
+    float expected = align == Align::start ? 0 : align == Align::end ? 200 - row.h : (200 - row.h) / 2;
+    check(row.h == 30 && std::abs(row.y - expected) < .01f, "alignment after measurement");
+  }
+}
+void tree_table() {
+  auto make = [] {
+    TreeTable table;
+    table.widths = {100, 50};
+    std::vector<TreeTable::Node> nodes;
+    for (Id i = 1; i <= 1000; ++i)
+      nodes.push_back({i * 10, {"row " + std::to_string(i), "value"}, {{i * 10 + 1, {"child", "x"}}}});
+    table.set_roots(std::move(nodes));
+    return table;
+  };
+  auto table = make();
+  const Rect view{5, 7, 150, 100};
+  check(table.visible_count() == 2000 && table.visible().size() == 2000, "expanded rows");
+  auto scene = table.render(view, 20, 410);
+  check(scene.nodes.size() == 12 && scene.nodes[0].id == 110 && scene.nodes[0].bounds.y == -3, "rows in view");
+  check(scene.nodes[2].id == 111 && scene.nodes[2].bounds.x == 21 && scene.vertical->position == 410 &&
+            scene.vertical->extent == 40000,
+        "child row");
+  // A stale offset stays within the rows after they shrink.
+  scene = table.render(view, 20, 1e6f);
+  check(scene.vertical->position == 39900 && scene.nodes.size() == 10 && scene.nodes[8].id == 10001, "offset limit");
+  table.toggle(10);
+  check(table.visible_count() == 1999 && table.render(view, 20).nodes[2].id == 20, "collapse");
+  table.toggle(10);
+  check(table.visible_count() == 2000 && table.render(view, 20).nodes[2].id == 11, "expand");
+  table.set_collapsed({10, 20});
+  check(table.collapsed().size() == 2 && table.visible_count() == 1998, "collapsed set");
+  table.set_collapsed({});
+  table.update_roots([](auto& roots) {
+    roots.resize(1);
+    roots[0].cells[0] = "edited";
+  });
+  check(table.visible_count() == 2 && table.render(view, 20).nodes[0].text == "edited", "edited rows");
+
+  // A copy lists its own rows and outlives the original.
+  auto original = std::make_unique<TreeTable>(make());
+  check(original->visible_count() == 2000, "original rows");
+  TreeTable copy = *original;
+  original->toggle(10);
+  check(copy.visible_count() == 2000 && original->visible_count() == 1999, "independent copies");
+  copy = *original;
+  TreeTable moved = std::move(*original);
+  original.reset();
+  check(copy.visible().back().cells[0] == "child" && copy.visible_count() == 1999, "copied rows");
+  check(moved.visible().back().key == 10001 && moved.visible_count() == 1999, "moved rows");
+
+  auto rejects = [](auto run) {
+    try {
+      run();
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  check(rejects([&] {
+          copy.render(view, 0);
+        }),
+        "row height");
+  copy.widths = {100};
+  check(rejects([&] {
+          copy.render(view, 20);
+        }) &&
+            rejects([&] {
+              copy.visible();
+            }),
+        "column count");
+  copy.widths = {100, 50};
+  check(copy.visible_count() == 1999, "recovered columns");
+  copy.set_roots({{1, {"a", "b"}}, {1, {"c", "d"}}});
+  check(rejects([&] {
+          copy.render(view, 20);
+        }),
+        "duplicate key");
+}
+void scene_translation() {
+  Scene scene;
+  Element plain{1, {1, 2, 3, 4}, "plain"};
+  Element clipped{2, {10, 20, 30, 40}, "clipped"};
+  clipped.clip = Rect{5, 6, 7, 8};
+  scene.add(plain);
+  scene.add(clipped);
+  scene.translate({2, -3});
+  check(scene.nodes[0].bounds == Rect{3, -1, 3, 4} && !scene.nodes[0].clip, "translated element");
+  check(scene.nodes[1].bounds == Rect{12, 17, 30, 40} && scene.nodes[1].clip == Rect{7, 3, 7, 8}, "translated clip");
+}
 }  // namespace
 int main() {
   try {
@@ -1851,6 +1984,9 @@ int main() {
     migration_contracts();
     prepaint_contracts();
     fixture_contracts();
+    row_alignment();
+    tree_table();
+    scene_translation();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

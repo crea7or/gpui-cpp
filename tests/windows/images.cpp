@@ -2,8 +2,10 @@
 #include <gpui/ui.h>
 
 #include <array>
+#include <clocale>
 #include <fstream>
 #include <iostream>
+#include <locale>
 #include <semaphore>
 #include <span>
 using namespace gpui;
@@ -89,6 +91,35 @@ int main(int argc, char** argv) {
         4,
         4);
     CHECK(!local->bgra[3] && local->bgra[10] == 255 && local->bgra[11] == 255);
+    {
+      // An application locale with a decimal comma must not change SVG numbers.
+      struct Comma : std::numpunct<wchar_t> {
+        wchar_t do_decimal_point() const override { return L','; }
+      };
+      struct Restore {
+        std::locale global = std::locale();
+        Restore() = default;
+        Restore(const Restore&) = delete;
+        Restore& operator=(const Restore&) = delete;
+        Restore(Restore&&) = delete;
+        Restore& operator=(Restore&&) = delete;
+        ~Restore() {
+          std::locale::global(global);
+          std::setlocale(LC_ALL, "C");
+        }
+      } restore;
+      auto draw = [] {
+        return rasterize_svg(
+            R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0.5 0.5 39.5 39.5" width="39.5" height="39.5"><rect x="1.5" y="1.5" width="4.5" height="4.5"/><text x="1.5" y="30" font-size="12.5px">Hi</text></svg>)",
+            40,
+            40);
+      };
+      const auto expected = draw()->bgra;
+      CHECK(std::setlocale(LC_ALL, "de-DE"));
+      std::locale::global(std::locale(std::locale::classic(), new Comma));
+      CHECK(std::string_view(std::localeconv()->decimal_point) == ",");
+      CHECK(draw()->bgra == expected);
+    }
     for (auto invalid : {R"(<svg><use href="file.svg#box"/></svg>)", R"(<svg><use id="box" href="#box"/></svg>)"}) {
       try {
         rasterize_svg(invalid, 4, 4);

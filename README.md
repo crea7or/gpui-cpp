@@ -7,7 +7,7 @@ Build native Windows applications with GPU-accelerated text, images, controls an
 
 gpui-cpp is an independent C++20 port of concepts and APIs from [Zed's GPUI](https://github.com/zed-industries/gpui). The static library uses Win32, Direct3D 11 and DirectWrite. Automatic rendering tries hardware adapters first and falls back to WARP. Building an app requires no Rust toolchain or Vulkan SDK.
 
-**Windows x64 developer preview 0.0.1** · [Release notes and known limitations](CHANGELOG.md)
+**Windows x64 developer preview 0.0.2** · [Release notes and known limitations](CHANGELOG.md)
 
 Build from source with Visual Studio 2022. You can [install the SDK locally](#use-gpui-in-your-app) and run the [consumer smoke test](CHANGELOG.md#try-it). The public API and ABI may change.
 
@@ -33,9 +33,12 @@ Open the task browser with `.\build\release\tasks.exe`. Its two windows share a 
 | `GPUI_RENDERER` | AUTO | D3D11 on Windows, RECORDING for headless. Incompatible pairs fail at configure time. |
 | `GPUI_WINDOWS` | On for Windows | Build the native renderer, host and samples. Turn it off for the portable core. |
 | `BUILD_TESTING` | On | Build tests and register them with CTest. |
+| `GPUI_BUILD_TESTS` | On at top level | Allow the tests. Off when another project embeds the library. |
+| `GPUI_BUILD_EXAMPLES` | On at top level | Build the examples. The tests also need them. |
+| `GPUI_WARNINGS_AS_ERRORS` | On at top level | Treat compiler warnings as errors. |
 | `GPUI_D3D_DIAGNOSTICS` | Off | Enable additional renderer checks. |
 | `GPUI_DESKTOP_TESTS` | Off | Exercise visible windows on an interactive desktop. |
-| `GPUI_ISOLATED_DESKTOP_TESTS` | Off | Exercise window commands on a separate Win32 desktop without switching desktops. |
+| `GPUI_ISOLATED_DESKTOP_TESTS` | Off | Exercise window commands and malformed clipboard data on a separate Win32 desktop without switching desktops. |
 | `GPUI_COVERAGE` | Off | Instrument a Clang test build with LLVM source coverage. |
 | `GPUI_BENCHMARKS` | Off | Build the [Windows performance suite](benchmarks/README.md) separately from CTest. |
 | `GPUI_ASAN` | Off | Enable AddressSanitizer with MSVC, Clang or GCC. See [toolchain notes](tests/README.md#addresssanitizer). |
@@ -68,7 +71,7 @@ Create a separate folder with these two files. For `CMakeLists.txt`, use the imp
 ```cmake
 cmake_minimum_required(VERSION 3.25)
 project(counter LANGUAGES CXX)
-find_package(gpui 0.0.1 CONFIG REQUIRED)
+find_package(gpui 0.0.2 CONFIG REQUIRED)
 add_executable(counter main.cpp)
 target_link_libraries(counter PRIVATE gpui::gpui)
 ```
@@ -140,9 +143,9 @@ A view can store local state directly. For shared state, create an `Entity<T>` i
 
 The numeric version lives in `project(gpui VERSION ...)` in [CMakeLists.txt](CMakeLists.txt). CMake generates `<gpui/version.h>` and `gpui-version.txt`. The installed text file is under `share/doc/gpui`.
 
-Use `gpui::version` for the full SemVer string. The constants `version_major`, `version_minor`, `version_patch`, `version_prerelease` and `version_build_metadata` are also in the `gpui` namespace. Version 0.0.1 defaults to empty prerelease and build metadata fields. Use a fresh build directory when switching versions because CMake caches these values.
+Use `gpui::version` for the full SemVer string. The constants `version_major`, `version_minor`, `version_patch`, `version_prerelease` and `version_build_metadata` are also in the `gpui` namespace. Version 0.0.2 defaults to empty prerelease and build metadata fields. Use a fresh build directory when switching versions because CMake caches these values.
 
-CMake package selection compares the numeric version within the requested major and minor series. Inspect the full string to distinguish prerelease builds.
+CMake package selection requires the exact numeric version, because preview releases are not binary compatible with each other. Raise the version whenever public headers change after a release. `python tools/check-version.py` checks this against the release tags. Inspect the full string to distinguish prerelease builds.
 
 ## Tests and coverage
 

@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <new>
@@ -14,7 +15,9 @@
 using namespace gpui;
 namespace {
 std::atomic<size_t> liveBytes = 0;
-constexpr size_t prefix = alignof(std::max_align_t) > sizeof(size_t) ? alignof(std::max_align_t) : sizeof(size_t);
+// malloc returns this alignment too. Keep it after the size header.
+constexpr size_t prefix = __STDCPP_DEFAULT_NEW_ALIGNMENT__;
+static_assert(prefix >= sizeof(size_t));
 void* allocate(size_t bytes) {
   auto* block = static_cast<std::byte*>(std::malloc(bytes + prefix));
   if (!block)
@@ -62,6 +65,14 @@ struct Growth {
     return now > start ? now - start : 0;
   }
 };
+void alignment() {
+  for (size_t bytes : {size_t(1), sizeof(size_t), size_t(100)}) {
+    auto* memory = operator new(bytes);
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+    operator delete(memory);
+    require(address % __STDCPP_DEFAULT_NEW_ALIGNMENT__ == 0, "misaligned allocation");
+  }
+}
 void timers() {
   constexpr auto hour = Tick(3600000);
   App app;
@@ -488,7 +499,8 @@ void undo_history() {
 }
 }  // namespace
 int main() try {
-  for (auto [name, run] : {std::pair{"timers", timers},
+  for (auto [name, run] : {std::pair{"alignment", alignment},
+                           {"timers", timers},
                            {"subscriptions", subscriptions},
                            {"atlas", atlas},
                            {"undo memory", undo_memory},

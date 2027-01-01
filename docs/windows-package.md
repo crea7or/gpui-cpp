@@ -7,13 +7,13 @@ This is a static C++20 Windows preview. Its C++ ABI is not frozen. Match archite
 To build from source, use the scripts in the repository root. Run `tools\build.cmd cl Release diagnostics` for the diagnostic suite or omit diagnostics for ordinary builds. The generated package is under `build/cl-Release/package`. Point CMAKE_PREFIX_PATH at this directory. The installed target carries the C++20 requirement and platform libraries. The SDK includes a minimal application in `share/gpui/consumer`.
 
 ~~~cmake
-find_package(gpui 0.0.1 CONFIG REQUIRED)
+find_package(gpui 0.0.2 CONFIG REQUIRED)
 target_link_libraries(my_application PRIVATE gpui::gpui)
 ~~~
 
 ## Package version
 
-CMake generates the public header `<gpui/version.h>` from the project version and optional SemVer identifiers. The installed SDK stores the complete string in `share/doc/gpui/gpui-version.txt`. For a numeric version request, CMake accepts the same major and minor with a patch at least as new as requested. Use `EXACT` to require a specific numeric version.
+CMake generates the public header `<gpui/version.h>` from the project version and optional SemVer identifiers. The installed SDK stores the complete string in `share/doc/gpui/gpui-version.txt`. CMake accepts only the exact numeric version requested, because preview releases are not binary compatible with each other.
 
 ## Rendering and fallback
 

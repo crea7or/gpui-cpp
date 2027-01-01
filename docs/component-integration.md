@@ -1,8 +1,8 @@
 # Updating GPUI Kit and GPUIcn
 
-The GPUI 0.0.1 preview keeps existing C++ call sites and CMake targets. Rebuild all three libraries and their applications together. Object layouts changed, including text selection state and cache bookkeeping. Mixing old object files with the new headers is unsafe even when the version string matches.
+The GPUI 0.0.2 preview keeps existing C++ call sites and CMake targets. Rebuild all three libraries and their applications together. Object layouts changed, including text selection state and cache bookkeeping. Mixing old object files with the new headers is unsafe even when the version string matches.
 
-If Kit currently requests GPUI 0.0.2, change both the minimum in `find_package(gpui ...)` in Kit's `CMakeLists.txt` and the minimum in `find_dependency(gpui ...)` in `cmake/gpui_kitConfig.cmake.in` to 0.0.1 before using the package provider. Use a clean prefix containing the recreated release. CMake cannot distinguish it from the older build with the same version. Alternatively, supply the updated GPUI source checkout via Kit's source provider.
+Request GPUI 0.0.2 in both `find_package(gpui ...)` in Kit's `CMakeLists.txt` and `find_dependency(gpui ...)` in `cmake/gpui_kitConfig.cmake.in` before using the package provider. The package accepts only the exact version. Use a clean prefix. Alternatively, supply the updated GPUI source checkout via Kit's source provider.
 
 1. Install GPUI into a clean prefix. For a source build, update Kit's GPUI checkout to the same revision used by the application.
 2. Configure GPUI Kit with `GPUI_KIT_PROVIDER=PACKAGE` and the new prefix on `CMAKE_PREFIX_PATH`, or provide one matching `gpui::gpui` target. Install Kit into the same prefix.

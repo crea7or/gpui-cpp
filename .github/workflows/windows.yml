@@ -1,0 +1,66 @@
+name: Windows backend
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Require a new version when public headers change
+        run: python3 tools/check-version.py
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debug
+            config: Debug
+            asan: 'OFF'
+          - name: asan
+            config: RelWithDebInfo
+            asan: 'ON'
+          - name: release
+            config: Release
+            asan: 'OFF'
+    name: windows-${{ matrix.name }}
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load the x64 developer environment
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version "[17.0,18.0)" -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (-not $vs) { throw "Visual Studio 2022 is missing" }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $loaded = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set"
+          if ($LASTEXITCODE) { throw "vcvars64.bat failed" }
+          foreach ($line in $loaded) {
+            $name, $value = $line -split '=', 2
+            if ($name -and $before[$name] -cne $value) { "$name=$value" | Out-File $env:GITHUB_ENV -Append -Encoding utf8 }
+          }
+      - run: cmake -S . -B build/windows -G Ninja -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=${{ matrix.config }} -DGPUI_BACKEND=WINDOWS -DGPUI_ASAN=${{ matrix.asan }} -DGPUI_ISOLATED_DESKTOP_TESTS=ON -DBUILD_TESTING=ON
+      - run: cmake --build build/windows --parallel 4
+      # Hosted runners have no GPU. Hardware cases need a local run.
+      - run: ctest --test-dir build/windows --parallel 2 --output-on-failure --no-tests=error -E hardware
+      - name: Check the installed package
+        if: matrix.asan == 'OFF'
+        run: |
+          cmake --install build/windows --prefix build/sdk || exit /b 1
+          cmake -S build/sdk/share/gpui/consumer -B build/consumer -G Ninja -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=${{ matrix.config }} "-DCMAKE_PREFIX_PATH=%CD%\build\sdk" || exit /b 1
+          cmake --build build/consumer || exit /b 1
+          build\consumer\consumer.exe --warp
+      - name: Check an embedded build
+        if: matrix.name == 'release'
+        run: |
+          cmake -S tests/embed -B build/embed -G Ninja -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=Release || exit /b 1
+          cmake --build build/embed --parallel 4 || exit /b 1
+          build\embed\embed.exe

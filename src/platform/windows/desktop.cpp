@@ -27,9 +27,13 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <set>
+#include <stop_token>
 
 #include "windows_services.h"
 #include "../common/window_state.h"
@@ -667,6 +671,149 @@ PlatformInfo windows_info() {
   info.autoHideScrollbars = setting(L"Control Panel\\Accessibility", L"DynamicScrollbars", 1) != 0;
   return info;
 }
+namespace {
+struct HttpHandle {
+  HttpHandle(const HttpHandle&) = delete;
+  HttpHandle& operator=(const HttpHandle&) = delete;
+  HttpHandle(HttpHandle&&) = delete;
+  HttpHandle& operator=(HttpHandle&&) = delete;
+  HINTERNET h;
+  explicit HttpHandle(HINTERNET value) : h(value) {}
+  ~HttpHandle() {
+    if (h)
+      WinHttpCloseHandle(h);
+  }
+};
+// Requests share a session for each proxy choice. WinHTTP loses an event handle
+// for most sessions it closes, so a session per request would grow without end.
+std::shared_ptr<HttpHandle> http_session(DWORD access, const std::wstring& proxy, const std::wstring& bypass) {
+  struct Session {
+    DWORD access;
+    std::wstring proxy, bypass;
+    std::shared_ptr<HttpHandle> handle;
+  };
+  constexpr size_t limit = 8;
+  // Kept open at exit, when WinHTTP may already be unloading.
+  static auto& sessions = *new std::vector<Session>;
+  static std::mutex mutex;
+  std::lock_guard guard(mutex);
+  for (auto& item : sessions)
+    if (item.access == access && item.proxy == proxy && item.bypass == bypass)
+      return item.handle;
+  auto handle = std::make_shared<HttpHandle>(WinHttpOpen(L"GPUI/1",
+                                                         access,
+                                                         proxy.empty() ? nullptr : proxy.c_str(),
+                                                         bypass.empty() ? nullptr : bypass.c_str(),
+                                                         WINHTTP_FLAG_ASYNC));
+  require(handle->h != nullptr, "HTTP session");
+  if (sessions.size() == limit)
+    sessions.erase(sessions.begin());
+  sessions.push_back({access, proxy, bypass, handle});
+  return handle;
+}
+// Runs one request on WinHTTP's threads, so the caller can leave as soon as it
+// is cancelled or out of time. WinHTTP may use the buffers until it reports the
+// closed handle. The callback context keeps them alive until then.
+class HttpTransfer {
+  using Clock = std::chrono::steady_clock;
+  struct State {
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    bool done = false, failed = false;
+    DWORD received = 0;
+    std::wstring headers;
+    std::vector<unsigned char> body;
+    std::array<unsigned char, desktopLimits::readChunkBytes> chunk{};
+  };
+  static void CALLBACK notify(HINTERNET, DWORD_PTR context, DWORD status, void*, DWORD size) noexcept {
+    auto* owner = reinterpret_cast<std::shared_ptr<State>*>(context);
+    if (!owner)
+      return;
+    if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+      delete owner;
+      return;
+    }
+    const bool failed = status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR;
+    if (!failed && status != WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE &&
+        status != WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE && status != WINHTTP_CALLBACK_STATUS_READ_COMPLETE)
+      return;
+    auto& state = **owner;
+    std::lock_guard guard(state.mutex);
+    state.failed = failed;
+    state.received = status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE ? size : 0;
+    state.done = true;
+    state.changed.notify_all();
+  }
+  std::shared_ptr<State> state = std::make_shared<State>();
+  HINTERNET request;
+  DWORD_PTR context = 0;
+  std::stop_token stop;
+  Tick stall;
+  Clock::time_point deadline;
+  // Returns false when the caller cancelled the request.
+  template <class F>
+  bool step(const char* action, F start) {
+    {
+      std::lock_guard guard(state->mutex);
+      state->done = false;
+    }
+    if (stop.stop_requested())
+      return false;
+    require(start() != FALSE, action);
+    std::unique_lock lock(state->mutex);
+    const auto until = std::min(deadline, Clock::now() + stall);
+    const bool done = state->changed.wait_until(lock, stop, until, [&] {
+      return state->done;
+    });
+    if (stop.stop_requested())
+      return false;
+    require(done, "HTTP timeout");
+    require(!state->failed, action);
+    return true;
+  }
+
+ public:
+  HttpTransfer(HINTERNET handle, std::stop_token token, Tick idle, Clock::time_point end)
+      : request(handle), stop(std::move(token)), stall(idle), deadline(end) {
+    require(WinHttpSetStatusCallback(
+                request, notify, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0) !=
+                WINHTTP_INVALID_STATUS_CALLBACK,
+            "HTTP callback");
+    auto owner = std::make_unique<std::shared_ptr<State>>(state);
+    context = reinterpret_cast<DWORD_PTR>(owner.get());
+    require(WinHttpSetOption(request, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof context) != FALSE,
+            "HTTP callback");
+    owner.release();
+  }
+  bool send(std::wstring headers, std::vector<unsigned char> body) {
+    state->headers = std::move(headers);
+    state->body = std::move(body);
+    const auto count = static_cast<DWORD>(state->body.size());
+    constexpr auto action = "image request failed";
+    return step(action,
+                [&] {
+                  return WinHttpSendRequest(request,
+                                            state->headers.empty() ? nullptr : state->headers.c_str(),
+                                            static_cast<DWORD>(state->headers.size()),
+                                            count ? state->body.data() : nullptr,
+                                            count,
+                                            count,
+                                            context);
+                }) &&
+           step(action, [&] {
+             return WinHttpReceiveResponse(request, nullptr);
+           });
+  }
+  // An empty chunk ends the response. No value means the caller cancelled.
+  std::optional<std::span<const unsigned char>> read() {
+    if (!step("image download", [&] {
+          return WinHttpReadData(request, state->chunk.data(), DWORD(state->chunk.size()), nullptr);
+        }))
+      return {};
+    return std::span<const unsigned char>(state->chunk).first(state->received);
+  }
+};
+}  // namespace
 static std::vector<unsigned char> read_image_url(std::string_view source,
                                                  std::stop_token stop,
                                                  bool local,
@@ -676,6 +823,7 @@ static std::vector<unsigned char> read_image_url(std::string_view source,
                                                  std::optional<std::string> bypass = {}) {
   if (stop.stop_requested())
     return {};
+  const auto started = std::chrono::steady_clock::now();
   auto url = wide(source);
   URL_COMPONENTS parts{};
   parts.dwStructSize = sizeof(parts);
@@ -690,18 +838,6 @@ static std::vector<unsigned char> read_image_url(std::string_view source,
     path.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
   if (parts.dwExtraInfoLength)
     path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-  struct Http {
-    Http(const Http&) = delete;
-    Http& operator=(const Http&) = delete;
-    Http(Http&&) = delete;
-    Http& operator=(Http&&) = delete;
-    HINTERNET h;
-    explicit Http(HINTERNET value) : h(value) {}
-    ~Http() {
-      if (h)
-        WinHttpCloseHandle(h);
-    }
-  };
   std::wstring endpoint, exceptions;
   if (proxy) {
     if (!proxy->starts_with("http://"))
@@ -717,28 +853,32 @@ static std::vector<unsigned char> read_image_url(std::string_view source,
       exceptions = wide(*bypass);
     }
   }
-  Http session{WinHttpOpen(L"GPUI/1",
-                           local ? WINHTTP_ACCESS_TYPE_NO_PROXY
-                                 : (proxy ? WINHTTP_ACCESS_TYPE_NAMED_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY),
-                           proxy ? endpoint.c_str() : nullptr,
-                           exceptions.empty() ? nullptr : exceptions.c_str(),
-                           0)};
-  if (options && (options->limit.count() <= 0 || options->limit.count() > INT32_MAX))
-    throw std::invalid_argument("HTTP timeout");
-  const int timeout = options ? static_cast<int>(options->limit.count()) : ImageRequest::timeoutMs;
-  require(session.h && WinHttpSetTimeouts(session.h, timeout, timeout, timeout, timeout), "HTTP session");
-  Http connection{WinHttpConnect(session.h, host.c_str(), parts.nPort, 0)};
+  const Tick stall = options ? options->limit : Tick(ImageRequest::timeoutMs);
+  const Tick total = options ? options->deadline : Tick(ImageRequest::deadlineMs);
+  for (auto duration : {stall, total})
+    if (duration.count() <= 0 || duration.count() > INT32_MAX)
+      throw std::invalid_argument("HTTP timeout");
+  const int timeout = static_cast<int>(stall.count());
+  const auto session = http_session(local   ? WINHTTP_ACCESS_TYPE_NO_PROXY
+                                    : proxy ? WINHTTP_ACCESS_TYPE_NAMED_PROXY
+                                            : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    endpoint,
+                                    exceptions);
+  HttpHandle connection{WinHttpConnect(session->h, host.c_str(), parts.nPort, 0)};
   require(connection.h != nullptr, "HTTP connection");
-  Http request{WinHttpOpenRequest(connection.h,
-                                  options && options->post ? L"POST" : L"GET",
-                                  path.c_str(),
-                                  nullptr,
-                                  nullptr,
-                                  nullptr,
-                                  local ? 0 : WINHTTP_FLAG_SECURE)};
+  HttpHandle request{WinHttpOpenRequest(connection.h,
+                                        options && options->post ? L"POST" : L"GET",
+                                        path.c_str(),
+                                        nullptr,
+                                        nullptr,
+                                        nullptr,
+                                        local ? 0 : WINHTTP_FLAG_SECURE)};
   DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION |
-                   ((options && options->redirect) ? 0 : WINHTTP_DISABLE_REDIRECTS);
-  require(request.h && WinHttpSetOption(request.h, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof disabled),
+                   ((options && options->redirect) ? 0 : WINHTTP_DISABLE_REDIRECTS) |
+                   // WinHTTP may resend a request whose reused connection was closed.
+                   ((options && options->post) ? WINHTTP_DISABLE_KEEP_ALIVE : 0);
+  require(request.h && WinHttpSetTimeouts(request.h, timeout, timeout, timeout, timeout) &&
+              WinHttpSetOption(request.h, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof disabled),
           "HTTP request");
   std::wstring headers;
   std::vector<unsigned char> bodyBytes;
@@ -756,18 +896,9 @@ static std::vector<unsigned char> read_image_url(std::string_view source,
     auto bytes = options->body.view();
     bodyBytes.assign(bytes.begin(), bytes.end());
   }
-  if (stop.stop_requested())
+  HttpTransfer transfer(request.h, stop, stall, started + total);
+  if (!transfer.send(std::move(headers), std::move(bodyBytes)))
     return {};
-  auto count = static_cast<DWORD>(bodyBytes.size());
-  require(WinHttpSendRequest(request.h,
-                             headers.empty() ? nullptr : headers.c_str(),
-                             static_cast<DWORD>(headers.size()),
-                             bodyBytes.empty() ? nullptr : bodyBytes.data(),
-                             count,
-                             count,
-                             0) &&
-              WinHttpReceiveResponse(request.h, nullptr),
-          "image request failed");
   DWORD status = 0, size = sizeof status;
   require(WinHttpQueryHeaders(
               request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr),
@@ -775,11 +906,16 @@ static std::vector<unsigned char> read_image_url(std::string_view source,
   if (responseStatus)
     *responseStatus = status;
   else if (status != ImageRequest::httpOk) {
-    std::array<char, ImageRequest::statusPreviewBytes> body{};
-    DWORD received = 0;
-    if (!WinHttpReadData(request.h, body.data(), DWORD(body.size()), &received))
-      received = 0;
-    ImageRequest::check_status(status, std::string_view(body.data(), received));
+    std::string preview;
+    try {
+      auto body = transfer.read();
+      if (!body)
+        return {};
+      body = body->first(std::min(body->size(), ImageRequest::statusPreviewBytes));
+      preview.assign(body->begin(), body->end());
+    } catch (const std::runtime_error&) { /* report the status without a preview */
+    }
+    ImageRequest::check_status(status, preview);
   }
   std::array<wchar_t, 32> length{};
   size = DWORD(length.size() * sizeof(wchar_t));
@@ -790,15 +926,11 @@ static std::vector<unsigned char> read_image_url(std::string_view source,
       ImageRequest::check_size(value);
   }
   std::vector<unsigned char> result;
-  while (!stop.stop_requested()) {
-    std::array<unsigned char, desktopLimits::readChunkBytes> chunk{};
-    DWORD n = 0;
-    require(WinHttpReadData(request.h, chunk.data(), DWORD(chunk.size()), &n) != 0, "image download");
-    if (!n)
+  while (auto chunk = transfer.read()) {
+    if (chunk->empty())
       return result;
-    ImageRequest::check_size(result.size() + n);
-    const auto batch = std::span(chunk).first(n);
-    result.insert(result.end(), batch.begin(), batch.end());
+    ImageRequest::check_size(result.size() + chunk->size());
+    result.insert(result.end(), chunk->begin(), chunk->end());
   }
   return {};
 }
@@ -1263,7 +1395,7 @@ static ClipboardData read_formats(const std::function<HGLOBAL(unsigned)>& lookup
       auto view = std::wstring_view(data, n);
       auto length = view.find(L'\0');
       if (length != view.npos) {
-        auto native = utf8(view.substr(0, length));
+        auto native = win_unicode::shown(view.substr(0, length));
         for (size_t i = 0; i < native.size(); ++i)
           if (native[i] != '\r' || native[i + 1] != '\n')
             result.text += native[i];
@@ -1302,7 +1434,8 @@ static ClipboardData read_formats(const std::function<HGLOBAL(unsigned)>& lookup
         throw std::length_error("clipboard filename");
       std::wstring name(n + 1, 0);
       name.resize(DragQueryFileW(drop, i, name.data(), n + 1));
-      result.paths.push_back(utf8(name));
+      if (auto path = win_unicode::path(name))
+        result.paths.push_back(std::move(*path));
     }
   }
   if (!includeImages)

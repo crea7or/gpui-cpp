@@ -4,6 +4,7 @@
 #endif
 #include <windows.h>
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -56,6 +57,19 @@ inline std::string encode(std::wstring_view text, Policy policy) {
 }
 inline std::string utf8(std::wstring_view text) {
   return encode(text, Policy::strict);
+}
+// Text from other programs can contain half a surrogate pair.
+inline std::string shown(std::wstring_view text) {
+  return encode(text, Policy::replace);
+}
+// Windows allows file names that UTF-8 cannot represent. A replacement
+// character would name another file, so such a name has no path.
+inline std::optional<std::string> path(std::wstring_view name) {
+  try {
+    return utf8(name);
+  } catch (const std::invalid_argument&) {
+    return {};
+  }
 }
 inline std::string repaired(const std::string& t) {
   if (t.size() > INT_MAX || ascii(t) ||

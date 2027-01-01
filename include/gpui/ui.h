@@ -796,6 +796,15 @@ struct Element {
     return *this;
   }
   Role a11y_role() const { return role; }
+  // Move the element together with its clip.
+  void translate(Point by) {
+    bounds.x += by.x;
+    bounds.y += by.y;
+    if (clip) {
+      clip->x += by.x;
+      clip->y += by.y;
+    }
+  }
   Element& aria_active_descendant(Id child) {
     activeDescendant = child;
     return *this;
@@ -1126,6 +1135,10 @@ struct Scene {
     layerStarts.clear();
   }
   size_t len() const { return nodes.size(); }
+  void translate(Point by) {
+    for (auto& node : nodes)
+      node.translate(by);
+  }
   void push_layer() { layerStarts.push_back(nodes.size()); }
   void pop_layer() {
     if (layerStarts.empty())

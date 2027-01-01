@@ -58,12 +58,16 @@ struct HttpRequest {
   bool post = false;
   AsyncBody body{};
   CustomHeaders headers{};
+  // Longest wait without progress.
   Tick limit{ImageRequest::timeoutMs};
   bool redirect = false;
+  // Longest time for the whole request.
+  Tick deadline{ImageRequest::deadlineMs};
+  // Bounds the whole request, including each wait.
   HttpRequest& timeout(Tick duration) {
     if (duration.count() <= 0 || duration.count() > INT32_MAX)
       throw std::invalid_argument("HTTP timeout");
-    limit = duration;
+    limit = deadline = duration;
     return *this;
   }
   HttpRequest& follow_redirects(bool value = true) {

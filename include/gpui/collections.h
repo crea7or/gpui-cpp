@@ -2,10 +2,14 @@
 #include <gpui/interaction.h>
 
 #include <cmath>
+#include <functional>
 #include <unordered_set>
 namespace gpui {
 // Values are stable keys. Expansion survives sorting or moving a subtree.
-struct TreeTable {
+// The expanded rows are listed once per change, so drawing costs only the rows
+// in view. Use the table on one thread.
+class TreeTable {
+ public:
   struct Node {
     Id key;
     std::vector<std::string> cells;
@@ -16,66 +20,124 @@ struct TreeTable {
     size_t depth;
     std::vector<std::string> cells;
   };
-  std::vector<Node> roots;
   std::vector<float> widths;
-  std::unordered_set<Id> collapsed;
+  const std::vector<Node>& roots() const { return tree; }
+  void set_roots(std::vector<Node> value) {
+    expanded.reset();
+    tree = std::move(value);
+  }
+  // Edit the nodes in place.
+  template <class F>
+  void update_roots(F edit) {
+    expanded.reset();
+    detail::ScopeExit changed{[this] {
+      expanded.reset();
+    }};
+    std::invoke(edit, tree);
+  }
+  const std::unordered_set<Id>& collapsed() const { return closed; }
+  void set_collapsed(std::unordered_set<Id> keys) {
+    expanded.reset();
+    closed = std::move(keys);
+  }
   void resize(size_t column, float width) {
     if (!std::isfinite(width) || width < 1)
       throw std::invalid_argument("column width");
     widths.at(column) = width;
   }
   void toggle(Id key) {
-    if (!collapsed.erase(key))
-      collapsed.insert(key);
+    expanded.reset();
+    if (!closed.erase(key))
+      closed.insert(key);
   }
+  size_t visible_count() const { return rows().size(); }
   std::vector<Row> visible() const {
-    std::vector<Row> rows;
+    std::vector<Row> result;
+    result.reserve(rows().size());
+    for (auto [node, depth] : rows())
+      result.push_back({node->key, depth, node->cells});
+    return result;
+  }
+  // The offset is limited to the rows, as in UniformList.
+  Scene render(Rect viewport, float rowHeight, float offset = 0) const {
+    UniformRows lines(rows().size(), rowHeight, std::max(0.f, viewport.h));
+    lines.set(offset);
+    Scene result;
+    for (auto [index, y] : lines.visible()) {
+      auto [node, depth] = rows()[index];
+      float x = viewport.x;
+      for (size_t i = 0; i < widths.size(); ++i) {
+        constexpr float depthIndent = 16;
+        float indent = i ? 0 : std::min(widths[i], float(depth) * depthIndent);
+        Element cell{i ? 0 : node->key,
+                     {x + indent, viewport.y + y, widths[i] - indent, rowHeight},
+                     node->cells[i],
+                     i ? Role::label : Role::treeItem};
+        cell.clip = viewport;
+        cell.ellipsis = true;
+        result.add(std::move(cell));
+        x += widths[i];
+      }
+    }
+    result.vertical = ScrollInfo{float(lines.position()), viewport.h, rowHeight * float(rows().size())};
+    return result;
+  }
+
+ private:
+  struct Line {
+    const Node* node;
+    size_t depth;
+  };
+  // Lines point into the tree, so a copied or moved table lists its own.
+  struct Lines {
+    std::vector<Line> items;
+    size_t columns = 0;
+    bool valid = false;
+    Lines() = default;
+    Lines(const Lines&) {}
+    Lines(Lines&& other) noexcept { other.reset(); }
+    Lines& operator=(const Lines&) {
+      reset();
+      return *this;
+    }
+    Lines& operator=(Lines&& other) noexcept {
+      reset();
+      other.reset();
+      return *this;
+    }
+    ~Lines() = default;
+    void reset() {
+      items.clear();
+      valid = false;
+    }
+  };
+  std::vector<Node> tree;
+  std::unordered_set<Id> closed;
+  mutable Lines expanded;
+  const std::vector<Line>& rows() const {
+    if (expanded.valid && expanded.columns == widths.size())
+      return expanded.items;
+    expanded.reset();
     std::unordered_set<Id> seen;
-    std::vector<std::pair<const Node*, size_t>> work;
+    std::vector<Line> work;
     auto push = [&](const auto& nodes, size_t depth) {
       for (auto it = nodes.rbegin(); it != nodes.rend(); ++it)
-        work.emplace_back(&*it, depth);
+        work.push_back({&*it, depth});
     };
-    push(roots, 0);
+    push(tree, 0);
     while (!work.empty()) {
-      auto [node, depth] = work.back();
+      auto line = work.back();
       work.pop_back();
-      if (!node->key || !seen.insert(node->key).second || node->cells.size() != widths.size())
+      const auto& node = *line.node;
+      if (!node.key || !seen.insert(node.key).second || node.cells.size() != widths.size())
         throw std::invalid_argument("table row");
-      rows.push_back({node->key, depth, node->cells});
-      if (!collapsed.contains(node->key))
-        push(node->children, depth + 1);
+      expanded.items.push_back(line);
+      if (!closed.contains(node.key))
+        push(node.children, line.depth + 1);
     }
-    return rows;
-  }
-  Scene render(Rect viewport, float rowHeight, float offset = 0) const {
-    if (!(rowHeight > 0))
-      throw std::invalid_argument("row height");
-    Scene result;
-    auto rows = visible();
-    float y = viewport.y - offset;
-    for (auto& row : rows) {
-      if (y >= viewport.y + viewport.h)
-        break;
-      if (y + rowHeight > viewport.y) {
-        float x = viewport.x;
-        for (size_t i = 0; i < widths.size(); ++i) {
-          constexpr float depthIndent = 16;
-          float indent = i ? 0 : std::min(widths[i], float(row.depth) * depthIndent);
-          Element cell{i ? 0 : row.key,
-                       {x + indent, y, widths[i] - indent, rowHeight},
-                       row.cells[i],
-                       i ? Role::label : Role::treeItem};
-          cell.clip = viewport;
-          cell.ellipsis = true;
-          result.add(std::move(cell));
-          x += widths[i];
-        }
-      }
-      y += rowHeight;
-    }
-    result.vertical = ScrollInfo{offset, viewport.h, rowHeight * float(rows.size())};
-    return result;
+    expanded.columns = widths.size();
+    expanded.valid = true;
+    return expanded.items;
   }
 };
 enum class AnimationPhase { waiting, running, finished };

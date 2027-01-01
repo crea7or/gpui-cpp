@@ -675,14 +675,17 @@ void drag(Receiver& view, HWND hwnd) {
 void drop(Receiver& view, HWND hwnd) {
   const float scale = float(GetDpiForWindow(hwnd)) / 96.f;
   const POINT target{LONG(std::lround(100 * scale)), LONG(std::lround(70 * scale))};
-  auto send = [&](POINT point, bool outside) {
-    constexpr std::wstring_view path = L"C:\\fixture.txt";
-    auto memory = GlobalAlloc(GHND, sizeof(DROPFILES) + (path.size() + 2) * sizeof(wchar_t));
+  static constexpr std::wstring_view plain = L"C:\\fixture.txt";
+  auto send = [&](POINT point, bool outside, std::initializer_list<std::wstring_view> names = {plain}) {
+    std::wstring paths;
+    for (auto name : names)
+      paths.append(name).push_back(L'\0');
+    auto memory = GlobalAlloc(GHND, sizeof(DROPFILES) + (paths.size() + 1) * sizeof(wchar_t));
     expect(memory != nullptr, "drop memory");
     auto header = static_cast<DROPFILES*>(GlobalLock(memory));
     expect(header != nullptr, "drop header");
     *header = {sizeof(DROPFILES), point, outside, TRUE};
-    std::memcpy(header + 1, path.data(), path.size() * sizeof(wchar_t));
+    std::memcpy(header + 1, paths.data(), paths.size() * sizeof(wchar_t));
     GlobalUnlock(memory);
     // The host releases the memory.
     SendMessageW(hwnd, WM_DROPFILES, reinterpret_cast<WPARAM>(memory), 0);
@@ -702,6 +705,15 @@ void drop(Receiver& view, HWND hwnd) {
   send(screen, true);
   expect(view.drops.size() == 3 && on_target(), "drop position in screen coordinates");
   expect(view.received == std::vector<std::string>{"C:\\fixture.txt"}, "dropped path");
+  // Windows allows names that UTF-8 cannot represent.
+  constexpr std::wstring_view unusual = L"C:\\a\xd800.txt";
+  view.received.clear();
+  send(target, false, {unusual, plain});
+  expect(view.drops.size() == 4 && view.received == std::vector<std::string>{"C:\\fixture.txt"},
+         "drop keeps the representable paths");
+  view.received.clear();
+  send(target, false, {unusual});
+  expect(view.drops.size() == 4 && view.received.empty() && view.w.valid(), "drop without a usable path");
 }
 void power(Receiver& view, HWND h) {
   auto signal = [&](WPARAM reason, WindowChange change) {

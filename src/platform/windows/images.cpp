@@ -18,7 +18,10 @@
 
 #include <cmath>
 #include "../../cache_probe.h"
+#include <clocale>
 #include <cstring>
+#include <locale>
+#include <memory>
 #include <sstream>
 #include <unordered_set>
 using Microsoft::WRL::ComPtr;
@@ -963,6 +966,16 @@ void SpriteBatch::paint_at(Scene& scene, const SpriteAtlas& atlas, Tick now) con
 }  // namespace gpui
 
 namespace gpui {
+namespace {
+// SVG numbers use a point whatever locale the application selects.
+float svg_number(const wchar_t* text, wchar_t** end) {
+  static const std::unique_ptr<std::remove_pointer_t<_locale_t>, decltype(&_free_locale)> classic(
+      _create_locale(LC_ALL, "C"), _free_locale);
+  if (!classic)
+    throw std::bad_alloc();
+  return _wcstof_l(text, end, classic.get());
+}
+}  // namespace
 struct ParsedSvg::Impl {
   Apartment apartment;
   DWORD owner = GetCurrentThreadId();
@@ -1006,7 +1019,7 @@ ParsedSvg::ParsedSvg(std::string_view source, FontResolver resolve) : impl(std::
       if (value.empty())
         return fallback;
       wchar_t* end = nullptr;
-      auto n = std::wcstof(value.c_str(), &end);
+      auto n = svg_number(value.c_str(), &end);
       if (!std::isfinite(n) || end == value.c_str() || (*end && std::wstring_view(end) != L"px"))
         throw std::invalid_argument("SVG text length");
       return n;
@@ -1028,13 +1041,14 @@ ParsedSvg::ParsedSvg(std::string_view source, FontResolver resolve) : impl(std::
           auto box = attr(L"viewBox", L"");
           std::replace(box.begin(), box.end(), L',', L' ');
           std::wistringstream input(box);
+          input.imbue(std::locale::classic());
           auto& r = state.viewBox;
           if (!(input >> r.x >> r.y >> r.w >> r.h) || !(r.w > 0 && r.h > 0))
             r = {};
           auto dimension = [&](const wchar_t* key, float fallback) {
             auto text = attr(key, L"");
             wchar_t* suffix = nullptr;
-            auto value = std::wcstof(text.c_str(), &suffix);
+            auto value = svg_number(text.c_str(), &suffix);
             if (!(value > 0 && std::isfinite(value)) || (*suffix && std::wstring_view(suffix) != L"px"))
               return fallback;
             return value;

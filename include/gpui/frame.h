@@ -77,12 +77,7 @@ class Frame {
         keys.add(node.id, i);
       } else if (node.id)
         namedLabels = true;
-      node.bounds.x += box.x;
-      node.bounds.y += box.y;
-      if (node.clip) {
-        node.clip->x += box.x;
-        node.clip->y += box.y;
-      }
+      node.translate({box.x, box.y});
     }
     keys.sort();
     if (!keys.unique())

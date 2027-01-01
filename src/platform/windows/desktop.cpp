@@ -33,6 +33,7 @@
 
 #include "windows_services.h"
 #include "../common/window_state.h"
+#include "unicode.h"
 using Microsoft::WRL::ComPtr;
 namespace gpui {
 namespace desktopLimits {
@@ -60,21 +61,14 @@ std::wstring wide(std::string_view input) {
     return {};
   if (input.size() > INT_MAX || input.find('\0') != input.npos)
     throw std::invalid_argument("invalid string");
-  int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), int(input.size()), nullptr, 0);
-  if (!n)
-    throw std::invalid_argument("invalid UTF-8");
-  std::wstring out(n, 0);
-  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), int(input.size()), out.data(), n);
-  return out;
+  return win_unicode::wide(input);
 }
 std::string utf8(std::wstring_view s) {
-  if (s.empty())
-    return {};
-  int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s.data(), int(s.size()), nullptr, 0, nullptr, nullptr);
-  require(n > 0, "UTF-16");
-  std::string output(n, 0);
-  WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s.data(), int(s.size()), output.data(), n, nullptr, nullptr);
-  return output;
+  try {
+    return win_unicode::utf8(s);
+  } catch (const std::invalid_argument&) {
+    throw std::runtime_error("UTF-16");
+  }
 }
 Rect rect(RECT r) {
   return {float(r.left), float(r.top), float(r.right - r.left), float(r.bottom - r.top)};

@@ -2,6 +2,8 @@
 // data structures behind layout, lists and key matching.
 #include "../../src/core/caught.h"
 #include <gpui/application.h>
+#include <gpui/frame_policy.h>
+#include <gpui/layout_cache.h>
 #include <gpui/elements.h>
 #include <gpui/frame.h>
 #include <gpui/graphics.h>
@@ -455,6 +457,72 @@ void shared_control_ids() {
   require(tree.nodes.size() == 2 && tree.ancestor(1, 2), "hidden decoration does not hide a control's children");
 }
 
+void shared_contracts() {
+  WrapCache<int> wraps;
+  const WrapKey key{"abc", 40, 1};
+  bool rejected = false;
+  try {
+    wraps.get(key, [&](auto& k) {
+      wraps.get(k, [](auto&) {
+        return 7;
+      });
+      return 42;
+    });
+  } catch (const std::logic_error&) {
+    rejected = true;
+  }
+  require(rejected && wraps.get(key,
+                                [](auto&) {
+                                  return 0;
+                                }) == 7,
+          "nested wrapping result survives");
+  require(wraps.get({"x", 20, 1},
+                    [&](auto&) {
+                      return wraps.get({"y", 20, 1}, [](auto&) {
+                        return 4;
+                      }) + 1;
+                    }) == 5,
+          "distinct wrap keys");
+  FrameImages frames;
+  Rect r{0, 0, 10, 10};
+  auto make = []() -> Bitmap {
+    return std::make_shared<Image>(1, 1, std::vector<unsigned char>{10, 20, 30, 255});
+  };
+  Bitmap inner;
+  rejected = false;
+  try {
+    frames.paint(1, r, r, [&] {
+      inner = frames.paint(1, r, r, make);
+      return make();
+    });
+  } catch (const std::logic_error&) {
+    rejected = true;
+  }
+  require(rejected && inner && frames.paint(1, r, r, make) == inner, "nested frame result survives");
+  inner.reset();
+  require(bool(frames.paint(1, r, r, make)), "replace expired weak image");
+  ApplicationHandle owner;
+  HeadlessWindows windows(owner);
+  auto handle = windows.open(7);
+  owner.update([&](App& app) {
+    bool caught = false;
+    try {
+      handle.read_with(app, [&](int n, const Window&) {
+        require(n == 7 && !handle.with_window_in(app, [](Window&) {}), "nested window borrow rejected");
+        throw std::logic_error("callback");
+      });
+    } catch (const std::logic_error& e) {
+      caught = std::string_view(e.what()) == "callback";
+    }
+    require(caught, "original window error");
+    handle.update_in(app, [](int& n, Window&, App&) {
+      ++n;
+    });
+    handle.read_with(app, [](int n, const Window&) {
+      require(n == 8, "borrow released");
+    });
+  });
+}
 void checked_text_and_caches() {
   struct Engine final : TextSystem {
     NoopTextSystem base;
@@ -1701,6 +1769,7 @@ int main() try {
                            {"text edits", text_edits},
                            {"IME active end", ime_active_end},
                            {"control identity", shared_control_ids},
+                           {"shared contracts", shared_contracts},
                            {"checked text and caches", checked_text_and_caches},
                            {"failed control edits", failed_control_edits},
                            {"nested image load", nested_image_load},

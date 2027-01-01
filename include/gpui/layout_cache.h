@@ -120,6 +120,7 @@ struct WrapKey {
 template <class T>
 class WrapCache {
   std::map<WrapKey, T> values;
+  detail::CacheLoads loads;
 
  public:
   template <class F>
@@ -129,7 +130,13 @@ class WrapCache {
     auto it = values.find(key);
     if (it != values.end())
       return it->second;
-    auto v = fn(key);
+    auto v = loads.load(
+        [&] {
+          return fn(key);
+        },
+        [&] {
+          return values.contains(key);
+        });
     return values.emplace(std::move(key), std::move(v)).first->second;
   }
   void clear() { values.clear(); }

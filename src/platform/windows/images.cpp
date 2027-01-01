@@ -482,16 +482,27 @@ static std::string svg_icon(std::string_view gzip) {
     throw std::invalid_argument("gzip icon checksum");
   return xml;
 }
+namespace {
+class SvgReader {
+  ComPtr<IStream> xml;
+  ComPtr<IXmlReader> reader;
+
+ public:
+  explicit SvgReader(std::string_view source)
+      : xml(stream(reinterpret_cast<const unsigned char*>(source.data()), source.size())) {
+    require(CreateXmlReader(__uuidof(IXmlReader), reinterpret_cast<void**>(reader.GetAddressOf()), nullptr));
+    require(reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit));
+    require(reader->SetInput(xml.Get()));
+  }
+  IXmlReader* operator->() const { return reader.Get(); }
+};
+}  // namespace
 // Direct2D uses the SVG 1.1 spelling. Resolve only same-document references
 // to leaf geometry. This excludes external resources and recursive use trees.
 static std::string local_uses(std::string_view source) {
   if (source.size() > decoderLimits::svgBytes || source.find("<!") != source.npos || source.find('\0') != source.npos)
     throw std::invalid_argument("invalid SVG reference");
-  auto xml = stream(reinterpret_cast<const unsigned char*>(source.data()), source.size());
-  ComPtr<IXmlReader> reader;
-  require(CreateXmlReader(__uuidof(IXmlReader), reinterpret_cast<void**>(reader.GetAddressOf()), nullptr));
-  require(reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit));
-  require(reader->SetInput(xml.Get()));
+  SvgReader reader(source);
   std::unordered_set<std::wstring> shapes, ids;
   std::vector<std::wstring> refs;
   XmlNodeType kind{};
@@ -978,11 +989,7 @@ ParsedSvg::ParsedSvg(std::string_view source, FontResolver resolve) : impl(std::
   auto& state = *impl;
   std::vector<std::wstring> fills;
   {
-    auto xml = stream(reinterpret_cast<const unsigned char*>(source.data()), source.size());
-    ComPtr<IXmlReader> reader;
-    require(CreateXmlReader(__uuidof(IXmlReader), reinterpret_cast<void**>(reader.GetAddressOf()), nullptr));
-    require(reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit));
-    require(reader->SetInput(xml.Get()));
+    SvgReader reader(source);
     auto attr = [&](const wchar_t* name, std::wstring fallback) {
       auto hr = reader->MoveToAttributeByName(name, nullptr);
       require(hr);

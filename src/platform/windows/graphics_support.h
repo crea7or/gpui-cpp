@@ -6,6 +6,7 @@
 
 // DirectWrite requires Windows SDK types.
 #include <dwrite_3.h>
+#include "font_names.h"
 #include <wrl/client.h>
 #include <gpui/text.h>
 #include <gpui/desktop.h>
@@ -61,61 +62,15 @@ inline void check(HRESULT hr) {
     throw GraphicsError(hr, s.str());
   }
 }
-// Most text is ASCII, where every byte is one UTF-16 unit.
-inline std::string utf8(std::wstring_view data) {
-  if (data.size() > INT_MAX)
-    throw std::length_error("text too long");
-  int length = int(data.size());
-  int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data.data(), length, nullptr, 0, nullptr, nullptr);
-  if (!size && length)
-    throw std::invalid_argument("incomplete UTF-16");
-  std::string output(size, 0);
-  if (size)
-    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data.data(), length, output.data(), size, nullptr, nullptr);
-  return output;
+inline std::wstring display(const std::string& text) {
+  return win_unicode::display(text);
 }
-inline bool ascii(std::string_view text) {
-  return std::ranges::all_of(text, [](char c) {
-    return static_cast<unsigned char>(c) < 0x80;
-  });
+inline std::wstring wide(const std::string& text) {
+  return win_unicode::wide(text);
 }
-inline std::wstring wide(const std::string& t) {
-  if (t.size() > INT_MAX)
-    throw std::length_error("text too long");
-  if (ascii(t))
-    return {t.begin(), t.end()};
-  int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, t.data(), int(t.size()), nullptr, 0);
-  if (!n && !t.empty())
-    throw std::invalid_argument("invalid UTF-8");
-  std::wstring s(n, 0);
-  if (n)
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, t.data(), int(t.size()), s.data(), n);
-  return s;
-}
-// Text for display only. Windows replaces each malformed sequence with U+FFFD,
-// so a damaged file name cannot end the session. Shaping stays strict, because
-// its byte offsets refer to the original string.
-inline std::wstring display(const std::string& t) {
-  if (t.size() > INT_MAX)
-    throw std::length_error("text too long");
-  if (ascii(t))
-    return {t.begin(), t.end()};
-  int n = MultiByteToWideChar(CP_UTF8, 0, t.data(), int(t.size()), nullptr, 0);
-  std::wstring s(n, 0);
-  if (n)
-    MultiByteToWideChar(CP_UTF8, 0, t.data(), int(t.size()), s.data(), n);
-  return s;
-}
-inline std::string repaired(const std::string& t) {
-  if (t.size() > INT_MAX || ascii(t) ||
-      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, t.data(), int(t.size()), nullptr, 0))
-    return t;
-  auto text = display(t);
-  int n = WideCharToMultiByte(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0, nullptr, nullptr);
-  std::string result(n, 0);
-  WideCharToMultiByte(CP_UTF8, 0, text.data(), int(text.size()), result.data(), n, nullptr, nullptr);
-  return result;
-}
+using win_unicode::utf8;
+using win_unicode::repaired;
+using win_unicode::ascii;
 inline ComPtr<IDWriteFactory> writeFactory() {
   ComPtr<IUnknown> object;
   check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), object.GetAddressOf()));

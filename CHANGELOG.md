@@ -1,5 +1,14 @@
 # gpui-cpp releases
 
+## Unreleased
+
+- Preserve a nested loader's published value in `WrapCache` and live image in
+  `FrameImages`. An outer load that tries to publish the same key now throws
+  `std::logic_error`. Loads for other keys remain valid. Rebuild consumers
+  with the updated headers because these caches gained private state.
+- Share Windows text conversion and font-name handling while retaining
+  strict validation for shaping and replacement characters for display.
+
 ## 0.0.1
 
 First developer preview for Windows x64. Build the static library from source

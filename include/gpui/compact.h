@@ -142,7 +142,7 @@ class Callback;
 template <class R, class... Args>
 class Callback<R(Args...)> {
   using Function = std::function<R(Args...)>;
-  std::unique_ptr<Function> item;
+  Boxed<Function> item;
 
  public:
   Callback() = default;
@@ -152,17 +152,8 @@ class Callback<R(Args...)> {
   Callback(F&& callable) {
     Function function(std::forward<F>(callable));
     if (function)
-      item = std::make_unique<Function>(std::move(function));
+      item.emplace(std::move(function));
   }
-  Callback(const Callback& other) : item(other.item ? std::make_unique<Function>(*other.item) : nullptr) {}
-  Callback(Callback&&) noexcept = default;
-  Callback& operator=(const Callback& other) {
-    if (this != &other)
-      *this = Callback(other);
-    return *this;
-  }
-  Callback& operator=(Callback&&) noexcept = default;
-  ~Callback() = default;
   friend bool operator==(const Callback& fn, std::nullptr_t) noexcept { return !fn.item; }
   void swap(Callback& other) noexcept { item.swap(other.item); }
   const std::type_info& target_type() const noexcept { return item ? item->target_type() : typeid(void); }
@@ -174,7 +165,7 @@ class Callback<R(Args...)> {
   const T* target() const noexcept {
     return item ? item->template target<T>() : nullptr;
   }
-  explicit operator bool() const noexcept { return item != nullptr; }
+  explicit operator bool() const noexcept { return item.has_value(); }
   R operator()(Args... args) const {
     if (!item)
       throw std::bad_function_call();

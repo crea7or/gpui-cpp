@@ -17,6 +17,7 @@
 #include <thread>
 
 #include "../../src/timing.h"
+#include "../../src/platform/windows/unicode.h"
 using namespace gpui;
 namespace {
 void require(bool ok, const std::string& message) {
@@ -41,6 +42,30 @@ struct Recorder {
   ~Recorder() { diagnostics::recording() = nullptr; }
   unsigned take() { return std::exchange(timings.textLayouts, 0u); }
 };
+void conversion() {
+  using namespace gpui::win_unicode;
+  const std::string text("a\0b\xf0\x9f\x98\x80", 7);
+  require(utf8(wide(text)) == text && wide(text).size() == 5, "embedded null and surrogate pair");
+  require(wide("").empty() && utf8(L"").empty(), "empty text");
+  bool rejected = false;
+  try {
+    (void)wide("\xff");
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  require(rejected && display("\xff") == L"\ufffd" && repaired("\xff") == "\xef\xbf\xbd", "invalid byte policy");
+  rejected = false;
+  try {
+    (void)utf8(std::wstring(1, wchar_t(0xd800)));
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  require(rejected, "unpaired surrogate");
+  auto names = windows_fonts();
+  auto legacy = WindowsFont::families(false);
+  std::sort(legacy.begin(), legacy.end());
+  require(!names.empty() && legacy == names, "legacy family names and sort order");
+}
 void retention() {
   // Exercise the normal policy without substituting tiny test capacities.
   ImageCache cache;
@@ -755,6 +780,7 @@ int main(int argc, char** argv) try {
   auto arguments = std::span(argv, size_t(argc));
   const std::string_view section = argc > 1 ? arguments[1] : "";
   for (auto [name, run] : {std::pair{"labels", labels},
+                           {"conversion", conversion},
                            {"retention", retention},
                            {"lifetimes", lifetimes},
                            {"visible", visible_content},

@@ -1,4 +1,5 @@
 #pragma once
+#include <gpui/cache_loads.h>
 #ifdef NDEBUG
 // Keep source locations captured by inline SDK calls relative to the include root.
 #line 6 "gpui/ui.h"
@@ -1018,22 +1019,6 @@ struct PrimitiveCounts {
   size_t total() const { return quads + shadows + underlines + images + text; }
 };
 namespace detail {
-// A user loader can call the same cache before the original miss is published.
-// Only probe the key again if another load actually completed in between.
-class CacheLoads {
-  size_t completed = 0;
-
- public:
-  template <class Load, class Contains>
-  auto load(Load&& make, Contains&& contains) {
-    const auto before = completed;
-    auto value = make();
-    if (completed != before && contains())
-      throw std::logic_error("recursive cache insertion");
-    ++completed;
-    return value;
-  }
-};
 // Decorative labels may share a control's ID and never own its input path.
 inline bool is_control(const Element& e) {
   return e.id && e.role != Role::label;
@@ -1609,30 +1594,30 @@ class CallbackList {
 template <class T>
 class Context;
 struct Window {
+ private:
+  template <class T, class F, class... Args>
+  static bool invoke_live(const WeakEntity<T>& weak, F& fn, Window& w, App& app, const Args&... args) {
+    auto live = weak.lock();
+    if (!live)
+      return false;
+    live.update(app, [&](T& value) {
+      Context<T> context(app, live);
+      std::invoke(fn, value, args..., w, context);
+    });
+    return true;
+  }
+
+ public:
   template <class T, class F>
   auto handler_for(const Entity<T>& entity, F fn) const {
     return [weak = entity.weak(), fn = std::move(fn)](Window& w, App& app) mutable {
-      auto live = weak.lock();
-      if (!live)
-        return false;
-      live.update(app, [&](T& value) {
-        Context<T> context(app, live);
-        std::invoke(fn, value, w, context);
-      });
-      return true;
+      return invoke_live(weak, fn, w, app);
     };
   }
   template <class T, class F>
   auto listener_for(const Entity<T>& entity, F fn) const {
     return [weak = entity.weak(), fn = std::move(fn)](const auto& event, Window& w, App& app) mutable {
-      auto live = weak.lock();
-      if (!live)
-        return false;
-      live.update(app, [&](T& value) {
-        Context<T> context(app, live);
-        std::invoke(fn, value, event, w, context);
-      });
-      return true;
+      return invoke_live(weak, fn, w, app, event);
     };
   }
   std::optional<Cursor> windowCursor;

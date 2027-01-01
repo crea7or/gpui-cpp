@@ -1163,6 +1163,15 @@ struct Target : Renderer {
       std::memcpy(map.pData, &quad, sizeof quad);
       c->Unmap(d.constants.Get(), 0);
     };
+    auto drawShadow = [&](Quad& shadow, uint32_t color, float opacity) {
+      unpack(color, shadow.color);
+      shadow.opacity *= opacity;
+      c->PSSetShader(d.ps.Get(), nullptr, 0);
+      uploadQuad(shadow);
+      c->Draw(4, 0);
+      if (timings)
+        ++timings->drawCalls;
+    };
     // Queue only cache hits. A miss may recycle an atlas page, so flush
     // before any operation that can overwrite a queued tile.
     Batch batch{float(width), float(height), {}, {}};
@@ -1287,13 +1296,7 @@ struct Target : Renderer {
           continue;
         shadow.radius = std::max(0.f, q.radius + grow);
         shadow.border[3] = -blur;
-        unpack(layer.color, shadow.color);
-        shadow.opacity *= layer.opacity;
-        c->PSSetShader(d.ps.Get(), nullptr, 0);
-        uploadQuad(shadow);
-        c->Draw(4, 0);
-        if (timings)
-          ++timings->drawCalls;
+        drawShadow(shadow, layer.color, layer.opacity);
       }
       if (n.shadowBlur > 0) {
         // Legacy shadow color is black.
@@ -1305,13 +1308,7 @@ struct Target : Renderer {
                          q.bounds.h + 2 * blur};
         shadow.radius += blur;
         shadow.border[3] = -blur;
-        unpack(0, shadow.color);
-        shadow.opacity *= hostMetrics::shadowOpacity;
-        c->PSSetShader(d.ps.Get(), nullptr, 0);
-        uploadQuad(shadow);
-        c->Draw(4, 0);
-        if (timings)
-          ++timings->drawCalls;
+        drawShadow(shadow, 0, hostMetrics::shadowOpacity);
       }
       if (!inside)
         continue;
@@ -1375,13 +1372,7 @@ struct Target : Renderer {
         shadow.borderStyle = -1;
         shadow.tile = {
             layer.offset.x * scale, layer.offset.y * scale, std::max(.01f, layer.blur * scale), layer.spread * scale};
-        unpack(layer.color, shadow.color);
-        shadow.opacity *= layer.opacity;
-        c->PSSetShader(d.ps.Get(), nullptr, 0);
-        uploadQuad(shadow);
-        c->Draw(4, 0);
-        if (timings)
-          ++timings->drawCalls;
+        drawShadow(shadow, layer.color, layer.opacity);
       }
     }
     flush();

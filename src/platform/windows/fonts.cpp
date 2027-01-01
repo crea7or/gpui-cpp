@@ -5,6 +5,7 @@
 // The following Windows SDK headers depend on windows.h.
 #include <dwrite_3.h>
 #include <gpui/desktop.h>
+#include "font_names.h"
 #include "../../cache_probe.h"
 #include <wrl/client.h>
 
@@ -94,11 +95,7 @@ WindowsFont::WindowsFont(std::string_view family, unsigned weight, bool italic) 
   if (family.empty() || family.size() > fontLimits::familyUnits || family.find(char(0)) != family.npos || weight < 1 ||
       weight > fontLimits::maxWeight)
     throw std::invalid_argument("font descriptor");
-  int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, family.data(), int(family.size()), nullptr, 0);
-  if (!length)
-    throw std::invalid_argument("font family");
-  std::wstring name(length, 0);
-  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, family.data(), int(family.size()), name.data(), length);
+  auto name = win_unicode::wide(family);
   ComPtr<IDWriteFontCollection> fonts;
   checked(state->factory->GetSystemFontCollection(&fonts));
   UINT32 index{};
@@ -134,28 +131,7 @@ std::vector<std::string> WindowsFont::families(bool typographic) {
     fonts = collection;
   else
     checked(s.factory->GetSystemFontCollection(&fonts));
-  std::vector<std::string> list;
-  for (UINT32 i = 0; i < fonts->GetFontFamilyCount(); ++i) {
-    ComPtr<IDWriteFontFamily> group;
-    checked(fonts->GetFontFamily(i, &group));
-    ComPtr<IDWriteLocalizedStrings> names;
-    checked(group->GetFamilyNames(&names));
-    UINT32 index = 0, length{};
-    BOOL found{};
-    checked(names->FindLocaleName(L"en-us", &index, &found));
-    if (!found)
-      index = 0;
-    checked(names->GetStringLength(index, &length));
-    std::wstring name(length + 1, 0);
-    checked(names->GetString(index, name.data(), length + 1));
-    int n = WideCharToMultiByte(CP_UTF8, 0, name.data(), int(length), nullptr, 0, nullptr, nullptr);
-    if (n) {
-      std::string value(n, 0);
-      WideCharToMultiByte(CP_UTF8, 0, name.data(), int(length), value.data(), n, nullptr, nullptr);
-      list.push_back(std::move(value));
-    }
-  }
-  return list;
+  return win_fonts::families(*fonts.Get(), checked, win_unicode::Policy::replace);
 }
 unsigned WindowsFont::face_index() const {
   return state->face->GetIndex();
@@ -194,20 +170,14 @@ std::string WindowsFont::family() const {
   checked(state->face.As(&face));
   ComPtr<IDWriteLocalizedStrings> names;
   checked(face->GetFamilyNames(&names));
-  UINT32 index = 0, n = 0;
-  BOOL found{};
-  checked(names->FindLocaleName(L"en-us", &index, &found));
-  if (!found)
-    index = 0;
-  checked(names->GetStringLength(index, &n));
-  std::wstring name(n + 1, 0);
-  checked(names->GetString(index, name.data(), n + 1));
-  int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), int(n), nullptr, 0, nullptr, nullptr);
-  if (!size)
+  auto name = win_fonts::localized(*names.Get(), checked);
+  if (name.empty())
     throw std::runtime_error("font family name");
-  std::string result(size, 0);
-  WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), int(n), result.data(), size, nullptr, nullptr);
-  return result;
+  try {
+    return win_unicode::utf8(name);
+  } catch (const std::invalid_argument&) {
+    throw std::runtime_error("font family name");
+  }
 }
 FontFaceInfo FontFaceInfo::from_font_data(std::span<const unsigned char> bytes, unsigned face) {
   return WindowsFont(bytes, face).info();

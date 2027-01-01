@@ -48,6 +48,7 @@ class FrameImages {
     bool active = false, evict = false;
   };
   std::map<Id, Sample> cache;
+  detail::CacheLoads loads;
 
  public:
   bool contains(Id key) const { return cache.contains(key); }
@@ -75,7 +76,10 @@ class FrameImages {
         it->second.active = true;
         return image;
       }
-    auto loaded = make();
+    auto loaded = loads.load(make, [&] {
+      auto current = cache.find(key);
+      return current != cache.end() && !current->second.image.expired();
+    });
     if (loaded)
       cache[key] = {loaded, true, false};
     return loaded;

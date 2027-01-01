@@ -206,17 +206,7 @@ struct DirectLayout final : TextLayout {
         ComPtr<IDWriteFontFace3> face;
         ComPtr<IDWriteLocalizedStrings> names;
         if (SUCCEEDED(run->fontFace->QueryInterface(IID_PPV_ARGS(&face))) && SUCCEEDED(face->GetFamilyNames(&names))) {
-          UINT32 length = 0, index = 0;
-          BOOL found = FALSE;
-          check(names->FindLocaleName(L"en-us", &index, &found));
-          if (!found)
-            index = 0;
-          check(names->GetStringLength(index, &length));
-          std::wstring name(length + 1, 0);
-          check(names->GetString(index, name.data(), length + 1));
-          auto n = WideCharToMultiByte(CP_UTF8, 0, name.data(), int(length), nullptr, 0, nullptr, nullptr);
-          row.family.resize(n);
-          WideCharToMultiByte(CP_UTF8, 0, name.data(), int(length), row.family.data(), n, nullptr, nullptr);
+          row.family = win_unicode::encode(win_fonts::localized(*names.Get(), check), win_unicode::Policy::replace);
         }
         std::vector<D2D1_POINT_2F> positions(run->glyphCount);
         bool computed = source.origins && SUCCEEDED(source.origins->ComputeGlyphOrigins(run, {x, y}, positions.data()));

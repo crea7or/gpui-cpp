@@ -960,7 +960,7 @@ struct Native {
                                   {double(origin.x), double(origin.y), double(rect.right), double(rect.bottom)},
                                   focused && !window.focus}};
     for (auto& item : window.scene.nodes) {
-      if (!item.id || item.role == Role::label)
+      if (!detail::is_control(item))
         continue;
       auto b = item.bounds;
       auto clip = item.clip.value_or(
@@ -2728,23 +2728,7 @@ std::vector<std::string> windows_fonts() {
   factory = writeFactory();
   ComPtr<IDWriteFontCollection> fonts;
   check(factory->GetSystemFontCollection(&fonts));
-  std::vector<std::string> result;
-  for (UINT32 i = 0; i < fonts->GetFontFamilyCount(); ++i) {
-    ComPtr<IDWriteFontFamily> family;
-    check(fonts->GetFontFamily(i, &family));
-    ComPtr<IDWriteLocalizedStrings> names;
-    check(family->GetFamilyNames(&names));
-    UINT32 index = 0, length = 0;
-    BOOL found = FALSE;
-    check(names->FindLocaleName(L"en-us", &index, &found));
-    if (!found)
-      index = 0;
-    check(names->GetStringLength(index, &length));
-    std::wstring name(length + 1, 0);
-    check(names->GetString(index, name.data(), length + 1));
-    name.resize(length);
-    result.push_back(win_graphics::utf8(name));
-  }
+  auto result = win_fonts::families(*fonts.Get(), check, win_unicode::Policy::strict);
   std::sort(result.begin(), result.end());
   return result;
 }

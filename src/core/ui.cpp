@@ -303,7 +303,7 @@ void Window::refine_indexed(Scene& s, const detail::IdIndex* keys) const {
       n.color = *n.groupPressedColor;
     if (!n.id && pointed == &n && n.hoverColor)
       n.color = *n.hoverColor;
-    if (!n.id || n.role == Role::label)
+    if (!detail::is_control(n))
       continue;
     if (n.id == focus) {
       auto border = focusVisible && n.keyboardFocusBorder ? n.keyboardFocusBorder : n.focusBorder;

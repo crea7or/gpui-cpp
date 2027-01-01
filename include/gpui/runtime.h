@@ -734,6 +734,11 @@ class Entity {
   friend class WeakEntity<T>;
   template <class>
   friend class EntityInputHandler;
+  void track_access(App& a) const {
+    check(a);
+    if (a.dependencies)
+      a.depend({state->id, std::shared_ptr<const uint64_t>(state, &state->revision), state->revision});
+  }
   void check(App& a) const {
     a.check();
     if (!state || state->registry.lock() != a.registry || state->writing)
@@ -849,9 +854,7 @@ class Entity {
   }
   template <class F>
   void read(App& a, F f, std::source_location loc = std::source_location::current()) const {
-    check(a);
-    if (a.dependencies)
-      a.depend({state->id, std::shared_ptr<const uint64_t>(state, &state->revision), state->revision});
+    track_access(a);
     App::Borrow scope(a, state->id, loc);
     auto s = state;
     detail::ScopeExit g{[&s] {
@@ -862,9 +865,7 @@ class Entity {
   }
   template <class F>
   void update(App& a, F f, std::source_location loc = std::source_location::current()) const {
-    check(a);
-    if (a.dependencies)
-      a.depend({state->id, std::shared_ptr<const uint64_t>(state, &state->revision), state->revision});
+    track_access(a);
     App::Borrow scope(a, state->id, loc);
     auto s = state;
     if (s->readers)
@@ -1451,6 +1452,18 @@ class TimerQueue {
 };
 }  // namespace detail
 class DedicatedExecutor;
+namespace detail {
+template <class F, class Send>
+auto submit_job(F&& fn, Send send) {
+  std::packaged_task<std::invoke_result_t<F>()> task(std::forward<F>(fn));
+  auto result = task.get_future();
+  if (!send(Job([task = std::move(task)]() mutable {
+        task();
+      })))
+    throw std::logic_error("closed executor");
+  return result;
+}
+}  // namespace detail
 class BackgroundExecutor {
   std::thread::id owner = std::this_thread::get_id();
   // Shared with the workers: a job may release the last executor reference.
@@ -1530,15 +1543,9 @@ class BackgroundExecutor {
   }
   template <class F>
   auto submit(F fn, int priority = 0) {
-    std::packaged_task<std::invoke_result_t<F>()> task(std::move(fn));
-    auto future = task.get_future();
-    if (!jobs->send(
-            [task = std::move(task)]() mutable {
-              task();
-            },
-            priority))
-      throw std::logic_error("closed executor");
-    return future;
+    return detail::submit_job(std::move(fn), [&](Job work) {
+      return jobs->send(std::move(work), priority);
+    });
   }
 };
 class DedicatedExecutor {
@@ -1611,14 +1618,9 @@ class DedicatedExecutor {
   DedicatedExecutor& operator=(DedicatedExecutor&&) = delete;
   template <class F>
   auto submit(F fn, int priority = 0) {
-    std::packaged_task<std::invoke_result_t<F>()> task(std::move(fn));
-    auto result = task.get_future();
-    Job work = [task = std::move(task)]() mutable {
-      task();
-    };
-    if (!(dispatch ? dispatch(std::move(work), priority) : jobs->send(std::move(work), priority)))
-      throw std::logic_error("closed executor");
-    return result;
+    return detail::submit_job(std::move(fn), [&](Job work) {
+      return dispatch ? dispatch(std::move(work), priority) : jobs->send(std::move(work), priority);
+    });
   }
 };
 }  // namespace gpui

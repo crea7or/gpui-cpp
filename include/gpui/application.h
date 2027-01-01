@@ -446,6 +446,23 @@ class WindowHandle {
     Slot(ApplicationHandle app, Entity<T> view) : owner(std::move(app)), root(std::move(view)) {}
   };
   std::weak_ptr<Slot> target;
+  struct Borrow {
+    Slot& slot;
+    explicit Borrow(Slot& value) : slot(value) { slot.busy = true; }
+    Borrow(const Borrow&) = delete;
+    Borrow& operator=(const Borrow&) = delete;
+    ~Borrow() { slot.busy = false; }
+  };
+  std::shared_ptr<Slot> try_slot() const {
+    auto slot = target.lock();
+    return slot && slot->owner.is_open() && !slot->busy ? slot : nullptr;
+  }
+  std::shared_ptr<Slot> available() const {
+    auto slot = try_slot();
+    if (!slot)
+      throw std::logic_error("closed or borrowed window");
+    return slot;
+  }
   explicit WindowHandle(const std::shared_ptr<Slot>& slot) : target(slot) {}
 
  public:
@@ -458,13 +475,10 @@ class WindowHandle {
   }
   template <class F>
   bool with_window_in(App& a, F&& fn) const {
-    auto slot = target.lock();
-    if (!slot || !slot->owner.is_open() || slot->busy)
+    auto slot = try_slot();
+    if (!slot)
       return false;
-    slot->busy = true;
-    detail::ScopeExit release{[&] {
-      slot->busy = false;
-    }};
+    Borrow guard(*slot);
     slot->root.read(a, [](const T&) {});
     std::invoke(std::forward<F>(fn), *slot->window);
     return true;
@@ -500,33 +514,21 @@ class WindowHandle {
     return result;
   }
   Entity<T> entity() const {
-    auto slot = target.lock();
-    if (!slot || !slot->owner.is_open() || slot->busy)
-      throw std::logic_error("closed or borrowed window");
+    auto slot = available();
     return slot->root;
   }
   template <class F>
   void update_in(App& app, F&& fn) const {
-    auto slot = target.lock();
-    if (!slot || !slot->owner.is_open() || slot->busy)
-      throw std::logic_error("closed or borrowed window");
-    slot->busy = true;
-    detail::ScopeExit release{[&] {
-      slot->busy = false;
-    }};
+    auto slot = available();
+    Borrow guard(*slot);
     slot->root.update(app, [&](T& root) {
       std::invoke(fn, root, *slot->window, app);
     });
   }
   template <class F>
   void read_with(App& app, F&& fn) const {
-    auto slot = target.lock();
-    if (!slot || !slot->owner.is_open() || slot->busy)
-      throw std::logic_error("closed or borrowed window");
-    slot->busy = true;
-    detail::ScopeExit release{[&] {
-      slot->busy = false;
-    }};
+    auto slot = available();
+    Borrow guard(*slot);
     slot->root.read(app, [&](const T& root) {
       std::invoke(fn, root, std::as_const(*slot->window));
     });

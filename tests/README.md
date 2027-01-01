@@ -17,7 +17,7 @@ The headless configuration runs the core tests, backend contracts and portable G
 
 ~~~powershell
 cmake -S . -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Debug -DGPUI_WINDOWS=OFF -DBUILD_TESTING=ON
-cmake --build build/core --target checks nested runtime_checks frame_checks interaction guidelines_checks public_api_checks regressions --parallel 2
+cmake --build build/core --target checks nested runtime_checks frame_checks interaction guidelines_checks public_api_checks regressions retention_checks --parallel 2
 ctest --test-dir build/core --output-on-failure
 ~~~
 
@@ -49,6 +49,8 @@ samples GDI objects, USER objects and total process handles every 20 cycles
 after closing the host and releasing the view. Cycle 20 remains the baseline.
 Growth above 2 GDI objects, 2 USER objects or 8 process handles, or four
 successively increasing samples at cycle 100, extends the run to 200 cycles.
+If the result still indicates growth at 200 cycles, the test collects four
+more samples through cycle 280 using the original baseline and ceilings.
 An isolated rise that settles produces a warning. Persistent growth or an
 unconfirmed plateau fails. Absolute limits of 64 GDI objects, 128 USER
 objects and 1,024 handles apply at every sample. These are test limits for
@@ -62,6 +64,27 @@ and CTest runs skip this extended target.
 ~~~powershell
 cmake --build build/windows --target lifecycle-stress
 ~~~
+
+## AddressSanitizer
+
+Use a separate build directory and add `-DGPUI_ASAN=ON` to the configure
+command. On Windows, prefer MSVC x64 and `-DCMAKE_BUILD_TYPE=RelWithDebInfo`
+to avoid incompatible Debug runtime checks. Run CTest in that directory.
+
+The GNU-style Clang and GCC drivers receive sanitizer flags during both
+compilation and linking. Windows `clang++` uses the static CRT in this
+configuration to match its sanitizer library. On Windows, Clang ASan
+uses fixed stack allocations to avoid an exception unwinding bug
+([LLVM #215376](https://github.com/llvm/llvm-project/issues/215376)).
+The regression suite checks a stack redzone and inspects an exception
+before and after a rethrow. Keep stack instrumentation enabled.
+
+Clang 19.1.5 on Windows can still report a stack-use-after-return in
+`__DestructExceptionObject` when explicitly setting
+`ASAN_OPTIONS=detect_stack_use_after_return=1`. This was reproduced in
+a standalone `std::jthread` that caught a worker exception and saved
+`std::current_exception()`. Record this opt-in run separately from the
+default Windows ASan configuration.
 
 ## Code coverage
 

@@ -38,7 +38,7 @@ Open the task browser with `.\build\release\tasks.exe`. Its two windows share a 
 | `GPUI_ISOLATED_DESKTOP_TESTS` | Off | Exercise window commands on a separate Win32 desktop without switching desktops. |
 | `GPUI_COVERAGE` | Off | Instrument a Clang test build with LLVM source coverage. |
 | `GPUI_BENCHMARKS` | Off | Build the [Windows performance suite](benchmarks/README.md) separately from CTest. |
-| `GPUI_ASAN` | Off | Enable MSVC AddressSanitizer checks. |
+| `GPUI_ASAN` | Off | Enable AddressSanitizer with MSVC, Clang or GCC. See [toolchain notes](tests/README.md#addresssanitizer). |
 
 ### Windows helper scripts
 
@@ -163,6 +163,8 @@ The [test guide](tests/README.md) lists the suites, fixtures and desktop require
 The [GPUI test inventory](tests/g4/upstream.tsv) links upstream cases to their C++ checks and records outstanding differences. See [the compatibility guide](tests/g4/README.md) for fixture setup, the upstream revision and the drift check. A passing adaptation covers only the assertions it runs.
 
 ### Frame and cache architecture
+
+The default `ImageCache` grows on demand up to 4,096 entries and a 64 MiB budget for keys and pixel storage. Repeated use of a smaller working set releases older images. Evicted bitmaps remain valid in caller-owned handles. Use `ImageCache::retain_all()` when entries must stay until explicit removal, or pass a byte budget for strict pixel LRU eviction. The [Windows cache probe](benchmarks/README.md#cache-retention-on-windows) measures reuse and retained memory.
 
 The [Mermaid diagram](docs/architecture.mmd) traces input, layout, rendering and capture. Cached views track revisions of entities read during rendering, including nested cached views. Invalidate the cache explicitly for changes outside GPUI's entity system.
 

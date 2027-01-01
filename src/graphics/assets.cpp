@@ -1,3 +1,4 @@
+#include "../core/caught.h"
 #include <gpui/extended_images.h>
 #include <cstring>
 namespace gpui {
@@ -17,7 +18,7 @@ Bitmap decode_image(std::span<const unsigned char> bytes, std::stop_token stop, 
         throw std::invalid_argument("short PNM");
       return bytes[at++];
     };
-    auto number = [&]() {
+    auto skip = [&] {
       while (at < bytes.size()) {
         if (bytes[at] == '#') {
           while (at < bytes.size() && bytes[at] != '\n')
@@ -27,6 +28,9 @@ Bitmap decode_image(std::span<const unsigned char> bytes, std::stop_token stop, 
         else
           break;
       }
+    };
+    auto number = [&]() {
+      skip();
       size_t start = at;
       unsigned value = 0;
       while (at < bytes.size() && bytes[at] >= '0' && bytes[at] <= '9') {
@@ -55,7 +59,13 @@ Bitmap decode_image(std::span<const unsigned char> bytes, std::stop_token stop, 
     }
     std::vector<unsigned char> pixels(size_t(w) * h * 4, 255);
     auto channel = [&]() {
-      unsigned v = type < 4 ? number() : take();
+      unsigned v = 0;
+      if (type == 1) {
+        // Plain bitmaps need no separator between their one-digit samples.
+        skip();
+        v = take() - '0';
+      } else
+        v = type < 4 ? number() : take();
       if (type >= 4 && max > 255)
         v = v * 256 + take();
       if (v > max)
@@ -102,7 +112,8 @@ Bitmap ImageAssets::load(std::string uri, std::stop_token stop) {
         throw std::system_error(std::make_error_code(std::errc::operation_canceled));
       return decoded;
     });
-  } catch (const std::system_error& error) {
+  } catch (const std::system_error&) {
+    const auto& error = gpui::detail::caught<std::system_error>();
     if (error.code() == std::errc::operation_canceled)
       return {};
     throw;

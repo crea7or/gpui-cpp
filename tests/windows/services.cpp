@@ -151,6 +151,19 @@ void board() {
     expect(received.image && received.image->bgra == data.image->bgra && received.text == data.text &&
                received.paths == data.paths,
            "board round trip");
+    std::promise<bool> acquired;
+    auto locked = acquired.get_future();
+    auto holder = std::async(std::launch::async, [&] {
+      bool ok = SetThreadDesktop(desktop) && OpenClipboard(nullptr);
+      acquired.set_value(ok);
+      if (ok) {
+        Sleep(12);
+        CloseClipboard();
+      }
+    });
+    expect(locked.get(), "temporary private clipboard lock");
+    expect(reader.w.read_clipboard(ClipboardKind::standard, false).text == data.text, "retry transient clipboard lock");
+    holder.get();
     expect(OpenClipboard(source.hwnd) != FALSE, "lock private board");
     auto blocked = reader.w.read_clipboard_async(app);
     app.pump();
@@ -619,6 +632,7 @@ struct Receiver : View {
   std::vector<WindowChange> updates;
   WindowControl control = WindowControl::client;
   void opened(DesktopWindow& handle) override { w = handle; }
+  std::vector<std::pair<Id, Point>> drops;
   void event(const Event&, Id) override {}
   bool accepts_files() const override { return true; }
   void files_received(std::vector<std::string> paths) override { received = std::move(paths); }
@@ -628,6 +642,14 @@ struct Receiver : View {
     Scene s;
     s.add({1, {0, 0, 180, 100}, "Hint"});
     s.nodes[0].help = "Fixture help";
+    for (auto [id, bounds] : {std::pair<Id, Rect>{2, {0, 0, 20, 20}}, {3, {90, 50, 90, 50}}}) {
+      Element target{id, bounds, "", Role::button};
+      target.on_drop([this, id](const Event& e) {
+        drops.push_back({id, {e.x, e.y}});
+        return false;
+      });
+      s.add(std::move(target));
+    }
     return s;
   }
 };
@@ -649,6 +671,37 @@ void drag(Receiver& view, HWND hwnd) {
   expect(view.received.size() == 2 && std::filesystem::equivalent(view.received[0], paths[0]) &&
              std::filesystem::equivalent(view.received[1], paths[1]),
          "shell paths");
+}
+void drop(Receiver& view, HWND hwnd) {
+  const float scale = float(GetDpiForWindow(hwnd)) / 96.f;
+  const POINT target{LONG(std::lround(100 * scale)), LONG(std::lround(70 * scale))};
+  auto send = [&](POINT point, bool outside) {
+    constexpr std::wstring_view path = L"C:\\fixture.txt";
+    auto memory = GlobalAlloc(GHND, sizeof(DROPFILES) + (path.size() + 2) * sizeof(wchar_t));
+    expect(memory != nullptr, "drop memory");
+    auto header = static_cast<DROPFILES*>(GlobalLock(memory));
+    expect(header != nullptr, "drop header");
+    *header = {sizeof(DROPFILES), point, outside, TRUE};
+    std::memcpy(header + 1, path.data(), path.size() * sizeof(wchar_t));
+    GlobalUnlock(memory);
+    // The host releases the memory.
+    SendMessageW(hwnd, WM_DROPFILES, reinterpret_cast<WPARAM>(memory), 0);
+  };
+  auto on_target = [&] {
+    auto [target, at] = view.drops.back();
+    return target == 3 && std::abs(at.x - 100) < 1 && std::abs(at.y - 70) < 1;
+  };
+  SendMessageW(hwnd, WM_PAINT, 0, 0);  // Events need a drawn frame.
+  send(target, false);
+  expect(view.drops.size() == 1 && on_target(), "drop position without a pointer");
+  SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(5, 5));
+  send(target, false);
+  expect(view.drops.size() == 2 && on_target(), "drop position beats the last pointer");
+  auto screen = target;
+  ClientToScreen(hwnd, &screen);
+  send(screen, true);
+  expect(view.drops.size() == 3 && on_target(), "drop position in screen coordinates");
+  expect(view.received == std::vector<std::string>{"C:\\fixture.txt"}, "dropped path");
 }
 void power(Receiver& view, HWND h) {
   auto signal = [&](WPARAM reason, WindowChange change) {
@@ -792,6 +845,8 @@ int main(int argc, char** argv) try {
     host_test(effects::energy);
   else if (name == "drag")
     host_test(drag);
+  else if (name == "drop")
+    host_test(drop);
   else if (name == "power")
     host_test(power);
   else if (name == "controls")

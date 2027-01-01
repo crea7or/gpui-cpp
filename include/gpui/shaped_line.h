@@ -177,7 +177,7 @@ struct StyledText {
       auto start = cuts[i - 1], end = cuts[i];
       if (start == end)
         continue;
-      TextRun run{start, end};
+      TextRun run{start, end, 0};
       for (auto& old : runs)
         if (old.first <= start && end <= old.last)
           run = old;
@@ -194,7 +194,7 @@ struct StyledText {
   }
   StyledText& with_highlights(std::span<const Highlight> ranges) { return with_runs(combine_highlights(text, ranges)); }
   std::unique_ptr<TextLayout> layout(TextSystem& system, float width, float size = uiDefaults::fontSize) const {
-    return system.shape(text, width, true, size);
+    return system.checked_shape(text, width, true, size);
   }
   Element element(Id id, Rect bounds) const {
     Element e{id, bounds, text, Role::label};

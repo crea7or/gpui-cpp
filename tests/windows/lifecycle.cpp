@@ -194,6 +194,8 @@ void check_resource_policy() {
   check(gui, {2, 3, 4, 3, 2}, false, false);
   check(gui, {2, 7, 7, 7, 7, 7, 7, 7, 7, 7}, true, false);
   check(gui, {2, 2, 2, 2, 9, 2, 2, 2, 2, 2}, true, false);
+  check(gui, {2, 2, 2, 2, 7, 7}, true, true);
+  check(gui, {2, 2, 2, 2, 7, 7, 7, 7}, true, false);
   check(gui, {2, 6, 6, 6, 6, 8, 10, 12, 14, 16}, true, true);
   check({"handles", 8, 1024}, {200, 201, 202, 203, 204, 205, 206, 207, 208, 209}, true, true);
   try {
@@ -337,6 +339,12 @@ int main(int argc, char** argv) try {
         gdi.record(objects);
         user.record(windowsUsed);
         processHandles.record(handles);
+        // A helper can first appear in the final sample. Require fresh evidence
+        // before accepting a late plateau, retaining the original reference and ceilings.
+        if (!extended && i + 1 == verifyCycles && (gdi.growing() || user.growing() || processHandles.growing())) {
+          cycles = verifyCycles + 4 * sampleInterval;
+          std::cout << "Checking late growth through cycle " << cycles << '\n';
+        }
         if (!extended && i + 1 == normalCycles &&
             (gdi.needs_verification() || user.needs_verification() || processHandles.needs_verification())) {
           cycles = verifyCycles;

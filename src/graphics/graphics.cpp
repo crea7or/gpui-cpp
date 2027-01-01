@@ -316,26 +316,45 @@ Bitmap ImageCache::get_or_insert(std::string key, const std::function<Bitmap()>&
   for (auto it = items.begin(); it != items.end(); ++it)
     if (it->key == key) {
       items.splice(items.begin(), items, it);
+      if (adaptive) {
+        items.front().used = ++access;
+        items.front().reused = true;
+        // Two passes without a touch indicate an inactive tail. Amortize
+        // release so a single lookup never destroys a whole large cache.
+        for (int n = 0; n < 2 && access - items.back().used > 2 * items.size(); ++n)
+          drop_oldest();
+      }
       return items.front().bitmap;
     }
-  auto image = load();
+  auto image = loads.load(load, [&] {
+    return contains(key);
+  });
   if (!image)
     throw std::invalid_argument("missing cache image");
-  auto size = image->bgra.size();
+  if (adaptive && key.capacity() / 2 > std::max<size_t>(key.size(), 16))
+    key = std::string(key.data(), key.size());
+  Item next{std::move(key), image, ++access};
+  const auto size = charge(next);
   if (size > limit)
     return image;
-  while (bytes > limit - size) {
-    bytes -= items.back().bitmap->bgra.size();
-    items.pop_back();
+  while (cost > limit - size || (adaptive && items.size() >= maxEntries)) {
+    // Give frequently reused images another turn during one-off scans.
+    if (adaptive && std::exchange(items.back().reused, false)) {
+      items.back().used = access;
+      items.splice(items.begin(), items, std::prev(items.end()));
+    } else
+      drop_oldest();
   }
-  items.push_front({std::move(key), image});
-  bytes += size;
+  items.push_front(std::move(next));
+  bytes += image->bgra.size();
+  cost += size;
   return image;
 }
 size_t ImageCache::remove_where(const std::function<bool(std::string_view)>& match) {
   return items.remove_if([&](auto& i) {
     if (!match(i.key))
       return false;
+    cost -= charge(i);
     bytes -= i.bitmap->bgra.size();
     return true;
   });
@@ -595,12 +614,28 @@ SpriteAtlas::SpriteAtlas(unsigned dimension) : side(dimension) {
     throw std::invalid_argument("atlas side");
   pixels.resize(size_t(side) * side * 4);
 }
+bool SpriteAtlas::remove_overflow(uint64_t id) {
+  auto found = standalone.find(id);
+  if (found == standalone.end())
+    return false;
+  overflowBytes -= found->second->image->bgra.size();
+  overflow.erase(found->second);
+  standalone.erase(found);
+  return true;
+}
+void SpriteAtlas::trim_overflow() {
+  while (overflowLimit && overflowBytes > *overflowLimit && overflow.size() > 1) {
+    // remove() destroys the entry, so it cannot borrow its key.
+    const auto key = std::move(overflow.front().key);
+    remove(key);
+  }
+}
 bool SpriteAtlas::remove(std::string_view key) {
   auto it = tiles.find(key);
   if (it == tiles.end())
     return false;
   auto tile = it->second;
-  if (standalone.erase(tile.id) == 0) {
+  if (!remove_overflow(tile.id)) {
     holes.push_back(tile);
     for (unsigned row = 0; row < tile.height; row++)
       std::fill_n(pixels.begin() + 4 * ((tile.y + row) * side + tile.x), 4 * tile.width, static_cast<unsigned char>(0));
@@ -613,6 +648,8 @@ bool SpriteAtlas::remove(std::string_view key) {
 void SpriteAtlas::clear() {
   holes.clear();
   standalone.clear();
+  overflow.clear();
+  overflowBytes = 0;
   invalidated.mark();
   tiles.clear();
   std::fill(pixels.begin(), pixels.end(), static_cast<unsigned char>(0));
@@ -630,19 +667,33 @@ AtlasTile SpriteAtlas::insert(std::string key, TextureKind kind, const std::func
   if (auto it = tiles.find(key); it != tiles.end()) {
     if (it->second.kind != kind)
       throw std::invalid_argument("atlas key kind");
+    if (auto found = standalone.find(it->second.id); found != standalone.end())
+      overflow.splice(overflow.end(), overflow, found->second);
     return it->second;
   }
-  auto image = make();
+  auto image = loads.load(make, [&] {
+    return tiles.contains(key);
+  });
   if (!image)
     throw std::invalid_argument("empty tile");
-  if (tiles.contains(key))
-    throw std::logic_error("recursive insertion");
-  if (image->width > side || image->height > side) {
+  auto spill = [&] {
     AtlasTile single{++serial, generation, kind, 0, 0, image->width, image->height, owner};
-    standalone.emplace(single.id, image);
-    tiles.emplace(std::move(key), single);
+    std::list<Overflow> added;
+    added.push_back({single.id, key, image});
+    auto [entry, inserted] = standalone.emplace(single.id, added.begin());
+    try {
+      tiles.emplace(std::move(key), single);
+    } catch (...) {
+      standalone.erase(entry);
+      throw;
+    }
+    overflow.splice(overflow.end(), added);
+    overflowBytes += image->bgra.size();
+    trim_overflow();
     return single;
-  }
+  };
+  if (image->width > side || image->height > side)
+    return spill();
   auto hole = std::find_if(holes.begin(), holes.end(), [&](auto& slot) {
     return slot.width == image->width && slot.height == image->height;
   });
@@ -657,7 +708,7 @@ AtlasTile SpriteAtlas::insert(std::string key, TextureKind kind, const std::func
       line = x = 0;
     }
     if (y + image->height > side)
-      clear();
+      return spill();
     left = x;
     top = y;
     x += image->width;
@@ -679,7 +730,7 @@ Bitmap SpriteAtlas::extract(const AtlasTile& tile) const {
   if (!valid(tile))
     throw std::out_of_range("expired atlas entry");
   if (auto it = standalone.find(tile.id); it != standalone.end())
-    return it->second;
+    return it->second->image;
   std::vector<unsigned char> result(4 * tile.width * tile.height);
   for (unsigned j = 0; j < tile.height; j++)
     std::copy_n(std::span(pixels).subspan(4 * ((tile.y + j) * side + tile.x)).data(),

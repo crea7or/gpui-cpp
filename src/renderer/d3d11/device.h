@@ -16,8 +16,11 @@
 #include <gpui/frame.h>
 #include <bit>
 #include <iostream>
+#include <limits>
+#include <list>
 #include <unordered_map>
 #include "../../timing.h"
+#include "../../cache_probe.h"
 namespace gpui::win_graphics {
 std::span<const unsigned char> vs_code();
 std::span<const unsigned char> ps_code();
@@ -83,6 +86,16 @@ struct Device {
   ComPtr<IDWriteFactory> dw;
   ComPtr<IDWriteTextFormat> font;
   ComPtr<IDXGIFactory2> factory;
+  ComPtr<IDXGIAdapter3> memory;
+  // The budget changes while other programs need graphics memory.
+  std::optional<diagnostics::VideoMemory> video_memory() const {
+    if (const auto& replaced = diagnostics::video_memory())
+      return replaced;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (!memory || FAILED(memory->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || !info.Budget)
+      return {};
+    return diagnostics::VideoMemory{info.Budget, info.CurrentUsage};
+  }
   bool software = false;
   unsigned hardwareAttempts = 0;
   explicit Device(Mode mode,
@@ -233,6 +246,8 @@ struct Device {
     DXGI_ADAPTER_DESC description{};
     check(adapter->GetDesc(&description));
     adapterInfo = description;
+    if (FAILED(adapter.As(&memory)))
+      memory.Reset();  // Requires Windows 10.
     if (auto run = diagnostics::startup()) {
       run->localMemoryKiB = {};
       ComPtr<IDXGIAdapter3> usage;
@@ -287,6 +302,17 @@ constexpr unsigned textureLimit(D3D_FEATURE_LEVEL level) {
   // FL 10.x supports at most 8192 texels along either axis.
   return level < D3D_FEATURE_LEVEL_11_0 ? 8192u : D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 }
+// Images may take half of the graphics memory that nothing else uses. Without
+// a known budget, allow a moderate amount.
+constexpr size_t spriteLimit(std::optional<diagnostics::VideoMemory> memory, size_t sprites) {
+  constexpr size_t unknownBudget = 512 * 1024 * 1024;
+  if (!memory)
+    return unknownBudget;
+  const auto others = memory->used - std::min<uint64_t>(memory->used, sprites);
+  return size_t(std::max<uint64_t>(reserveBytes, (memory->budget - std::min(memory->budget, others)) / 2));
+}
+static_assert(spriteLimit(diagnostics::VideoMemory{1000000000, 300000000}, 100000000) == 400000000 &&
+              spriteLimit(diagnostics::VideoMemory{1000, 2000}, 0) == reserveBytes);
 static_assert(textureLimit(D3D_FEATURE_LEVEL_10_0) == 8192 && textureLimit(D3D_FEATURE_LEVEL_10_1) == 8192 &&
               textureLimit(D3D_FEATURE_LEVEL_11_0) == 16384);
 struct Target : Renderer {
@@ -306,6 +332,8 @@ struct Target : Renderer {
     unsigned height = initialHeight;
     unsigned left = 0, top = 0, shelf = 0;
     uint64_t used = 0, generation = 0;
+    // Area of the labels on this page, and of those drawn in the used frame.
+    size_t filled = 0, drawn = 0;
     bool place(unsigned w, unsigned h) {
       if (left + w > extent) {
         top += shelf + 2;
@@ -317,33 +345,53 @@ struct Target : Renderer {
   std::vector<Page> pages;
   size_t current = 0;
   uint64_t frame = 0;
+  // Different labels drawn in the current frame.
+  size_t drawnLabels = 0;
   ID3D11Texture2D* atlas() const { return pages.empty() ? nullptr : pages.front().texture.Get(); }
   struct Sprite {
     Bitmap image;
     uint64_t used;
     ComPtr<ID3D11ShaderResourceView> texture;
   };
-  std::vector<Sprite> sprites;
+  // Ordered by last use. Each entry keeps its image alive, so the index can
+  // use the image address as a key.
+  std::list<Sprite> sprites;
+  std::unordered_map<const Image*, std::list<Sprite>::iterator> spriteIndex;
   size_t spriteBytes = 0;
+  void forgetOldestSprite() {
+    const auto& image = sprites.front().image;
+    spriteBytes -= image->bgra.size();
+    spriteIndex.erase(image.get());
+    sprites.pop_front();
+  }
+  struct Usage {
+    size_t count = 0, bytes = 0;
+  };
+  // Images that the current frame has not drawn.
+  Usage idleSprites() const {
+    Usage idle{sprites.size(), spriteBytes};
+    for (auto it = sprites.rbegin(); it != sprites.rend() && it->used == frame; ++it) {
+      --idle.count;
+      idle.bytes -= it->image->bgra.size();
+    }
+    return idle;
+  }
   ID3D11ShaderResourceView* sprite(const Bitmap& bitmap, Rect& tile) {
     tile = {0, 0, -float(bitmap->width), float(bitmap->height)};
     auto* stats = diagnostics::recording();
-    for (auto& sprite : sprites)
-      if (sprite.image == bitmap) {
-        sprite.used = frame;
-        if (stats)
-          ++stats->spriteHits;
-        return sprite.texture.Get();
-      }
+    if (auto found = spriteIndex.find(bitmap.get()); found != spriteIndex.end()) {
+      auto entry = found->second;
+      entry->used = frame;
+      sprites.splice(sprites.end(), sprites, entry);
+      if (stats)
+        ++stats->spriteHits;
+      return entry->texture.Get();
+    }
     const auto bytes = bitmap->bgra.size();
-    while (!sprites.empty() && (sprites.size() >= spriteCountLimit || spriteBytes + bytes > spriteByteBudget)) {
-      auto oldest = std::min_element(sprites.begin(), sprites.end(), [](const auto& a, const auto& b) {
-        return a.used < b.used;
-      });
-      spriteBytes -= oldest->image->bgra.size();
-      if (oldest != sprites.end() - 1)
-        *oldest = std::move(sprites.back());
-      sprites.pop_back();
+    if (spriteBytes + bytes > reserveBytes) {
+      const auto limit = spriteLimit(d.video_memory(), spriteBytes);
+      while (!sprites.empty() && spriteBytes + bytes > limit)
+        forgetOldestSprite();
     }
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = bitmap->width;
@@ -361,7 +409,10 @@ struct Target : Renderer {
       ++stats->spriteUploads;
     Sprite next{bitmap, frame, {}};
     check(d.gpu->CreateShaderResourceView(image.Get(), nullptr, &next.texture));
-    sprites.push_back(std::move(next));
+    std::list<Sprite> added;
+    added.push_back(std::move(next));
+    spriteIndex.emplace(bitmap.get(), added.begin());
+    sprites.splice(sprites.end(), added);
     spriteBytes += bytes;
     return sprites.back().texture.Get();
   }
@@ -388,6 +439,8 @@ struct Target : Renderer {
     size_t page = 0;
     bool origin = false;
     ComPtr<IDWriteTextLayout> layout{};
+    uint64_t used = 0;
+    size_t footprint() const { return size_t(tile.w + 2) * size_t(tile.h + 2); }
     bool matches(const Element& n, float factor, bool checkColor = true) const {
       return text == n.text && width == n.bounds.w && height == n.bounds.h && scale == factor &&
              fontSize == n.fontSize && bold == n.bold && underline == n.underline && runs == n.runs && wrap == n.wrap &&
@@ -433,7 +486,41 @@ struct Target : Renderer {
     largeBytes -= it->second.area.bytes();
     large.erase(it);
   }
+  // Every label drawn in this frame stays cached. Overlapping labels could
+  // still grow without bound, so a limit based on the surface size applies.
+  size_t surfaceBytes() const { return size_t(width) * height * 4; }
+  // Hidden content kept for reuse, such as the rows that just scrolled away or
+  // the previous tab. One full surface is enough to return to it.
+  size_t hiddenBytes() const { return std::max(reserveBytes, surfaceBytes()); }
+  size_t largeLabelLimit() const { return hiddenBytes() + 2 * surfaceBytes(); }
+  size_t liveLargeBytes() const {
+    size_t total = 0;
+    for (const auto& [id, entry] : large)
+      if (entry.used == frame)
+        total += entry.area.bytes();
+    return total;
+  }
+  void forgetOldestLarge() {
+    forgetLarge(std::min_element(large.begin(), large.end(), [](const auto& a, const auto& b) {
+      return a.second.used < b.second.used;
+    }));
+  }
+  // The budgets cover only what the current frame does not show. Entries are
+  // evicted oldest first, so idle ones always go before live ones.
+  void trimCaches() {
+    for (auto idle = idleSprites(); idle.count > reserveSprites || idle.bytes > hiddenBytes(); --idle.count) {
+      idle.bytes -= sprites.front().image->bgra.size();
+      forgetOldestSprite();
+    }
+    trimPages();
+    if (largeBytes <= hiddenBytes())
+      return;
+    const auto live = liveLargeBytes();
+    while (largeBytes - live > hiddenBytes())
+      forgetOldestLarge();
+  }
   void resetAtlas() {
+    spriteIndex.clear();
     sprites.clear();
     spriteBytes = 0;
     labels.clear();
@@ -475,27 +562,112 @@ struct Target : Renderer {
     check(d.gpu->CreateShaderResourceView(next.texture.Get(), nullptr, &next.view));
     return next;
   }
-  // Prefer a page that the last two frames left unused, then a new page.
-  // Recycle a live page only at the limit. Draws and copies share an immediate
-  // context, so earlier draws consume their tiles before the storage is reused.
+  size_t hiddenPages() const {
+    constexpr size_t pageBytes = size_t(extent) * extent * 4;
+    return std::max(reservePages, (surfaceBytes() + pageBytes - 1) / pageBytes);
+  }
+  // Labels that fill the surface once take at most four times their area when
+  // packed. Only overlapping labels can need more.
+  size_t pageLimit() const {
+    constexpr size_t pageArea = size_t(extent) * extent;
+    return hiddenPages() + 4 * ((size_t(width) + extent) * (size_t(height) + extent) / pageArea + 1);
+  }
+  size_t labelLimit() const { return std::max(reserveLabels, 2 * drawnLabels); }
+  // The share of a page's labels that this frame has drawn so far.
+  double usage(const Page& page) const {
+    if (page.used != frame)
+      return 0;
+    return page.filled ? double(page.drawn) / double(page.filled) : 1;
+  }
+  bool mostlyHidden(const Page& page) const { return usage(page) < .5; }
+  size_t leastUsedPage() const {
+    size_t result = 0;
+    for (size_t i = 1; i < pages.size(); ++i)
+      if (std::pair(usage(pages[i]), pages[i].used) < std::pair(usage(pages[result]), pages[result].used))
+        result = i;
+    return result;
+  }
+  ID3D11ShaderResourceView* use(Label& label) {
+    auto& page = pages[label.page];
+    if (std::exchange(page.used, frame) != frame)
+      page.drawn = 0;
+    if (std::exchange(label.used, frame) != frame) {
+      page.drawn += label.footprint();
+      ++drawnLabels;
+    }
+    return page.view.Get();
+  }
+  Page& addPage(unsigned h) {
+    pages.push_back(makePage(h));
+    current = pages.size() - 1;
+    return pages.back();
+  }
+  Page& recycle(size_t index, unsigned h) {
+    auto& page = pages[index];
+    const auto generation = page.generation + 1;
+    if (page.height < h)
+      page = makePage(h);
+    page.generation = generation;
+    page.left = page.top = page.shelf = 0;
+    page.filled = page.drawn = 0;
+    current = index;
+    std::erase_if(labels, [&](const auto& item) {
+      return item.second.page == index;
+    });
+    return page;
+  }
+  void removePage(size_t index) {
+    const auto last = pages.size() - 1;
+    std::erase_if(labels, [&](const auto& item) {
+      return item.second.page == index;
+    });
+    if (index != last) {
+      for (auto& [id, label] : labels)
+        if (label.page == last)
+          label.page = index;
+      pages[index] = std::move(pages[last]);
+    }
+    pages.pop_back();
+    if (current == last)
+      current = index;
+    current = std::min(current, pages.size() - 1);
+  }
+  // Give back pages above the reserve once their labels are hidden. Labels that
+  // are still drawn from a mostly hidden page move to another one in the next
+  // frame. Move one page at a time to spread that work.
+  void trimPages() {
+    for (bool moved = false; pages.size() > hiddenPages();) {
+      const auto index = leastUsedPage();
+      const bool idle = pages[index].used != frame;
+      if (!idle && (moved || !mostlyHidden(pages[index])))
+        return;
+      moved = moved || !idle;
+      removePage(index);
+    }
+  }
+  // Prefer a page that the last two frames left unused. Otherwise grow as long
+  // as the frame needs the other pages. Each frame marks its cached labels
+  // before it adds new ones, so a page that is mostly hidden can be reused.
+  // Draws and copies share an immediate context, so earlier draws consume their
+  // tiles before the storage is reused.
   Page& reserve(unsigned w, unsigned h) {
-    if (!pages.empty() && labels.size() < hostMetrics::labelLimit && pages[current].place(w, h))
+    const bool room = labels.size() < labelLimit();
+    if (!pages.empty() && room && pages[current].place(w, h))
       return pages[current];
     auto oldest = std::min_element(pages.begin(), pages.end(), [](const Page& a, const Page& b) {
       return a.used < b.used;
     });
     const bool live = oldest != pages.end() && oldest->used + 1 >= frame;
-    const bool room = labels.size() < hostMetrics::labelLimit;
-    if (pages.empty() || (live && room && pages.size() < atlasPageLimit)) {
+    if (!pages.empty() && !live)
+      return recycle(size_t(oldest - pages.begin()), h);
+    if (pages.empty() || (room && pages.size() < hiddenPages())) {
       // Preserve recent rows for reverse scrolling as the working set grows.
       const auto pageHeight = pages.empty() ? initialHeight : std::min(extent, pages.back().height * 2);
-      pages.push_back(makePage(std::max(h, pageHeight)));
-      current = pages.size() - 1;
-      return pages.back();
+      return addPage(std::max(h, pageHeight));
     }
-    // With all eight pages live, expand a short page before evicting labels.
-    // Keep the page index and texel positions valid for every cached run.
-    if (live && room) {
+    // Expand short pages before adding more. Keep the page index and texel
+    // positions valid for every cached run.
+    if (room) {
       for (size_t i = 0; i < pages.size(); ++i) {
         auto& page = pages[i];
         if (page.height == extent)
@@ -513,16 +685,10 @@ struct Target : Renderer {
         return page;
       }
     }
-    const auto generation = oldest->generation + 1;
-    if (oldest->height < h)
-      *oldest = makePage(h);
-    oldest->generation = generation;
-    current = size_t(oldest - pages.begin());
-    std::erase_if(labels, [&](const auto& item) {
-      return item.second.page == current;
-    });
-    oldest->left = oldest->top = oldest->shelf = 0;
-    return *oldest;
+    const auto least = leastUsedPage();
+    if (room && !mostlyHidden(pages[least]) && pages.size() < pageLimit())
+      return addPage(extent);
+    return recycle(least, h);
   }
   void trim() override {
     readback.Reset();
@@ -538,7 +704,8 @@ struct Target : Renderer {
                                         Id hash,
                                         ComPtr<IDWriteTextLayout>* layout = nullptr,
                                         size_t* index = nullptr) {
-    auto* stats = diagnostics::recording();
+    // A lookup for a layout to reuse repeats an earlier one.
+    auto* stats = layout ? nullptr : diagnostics::recording();
     if (stats)
       ++stats->labelLookups;
     auto [firstLabel, lastLabel] = labels.equal_range(hash);
@@ -554,19 +721,13 @@ struct Target : Renderer {
         *index = it->second.page;
       if (stats)
         ++stats->labelHits;
-      auto& page = pages[it->second.page];
-      page.used = frame;
       tile = it->second.tile;
-      return page.view.Get();
+      return use(it->second);
     }
     return nullptr;
   }
-  ID3D11ShaderResourceView* label(const Element& n,
-                                  float scale,
-                                  const D3D11_RECT& clip,
-                                  Rect& tile,
-                                  ComPtr<ID3D11ShaderResourceView>& transientView,
-                                  size_t* index = nullptr) {
+  ID3D11ShaderResourceView* label(
+      const Element& n, float scale, const D3D11_RECT& clip, Rect& tile, size_t* index = nullptr) {
     const float insetForText = n.textAtOrigin ? 0.f : float(hostMetrics::labelInset);
     if (!n.paintText || n.text.empty() || n.bounds.w <= insetForText)
       return nullptr;
@@ -582,6 +743,8 @@ struct Target : Renderer {
         if (!area.bytes())
           return nullptr;
         if (entry.area.contains(area)) {
+          if (auto* p = diagnostics::cacheProbe)
+            p->wide.lookup(true);
           entry.used = frame;
           tile = entry.area.tile();
           return entry.view.Get();
@@ -625,6 +788,8 @@ struct Target : Renderer {
       return nullptr;
     DWRITE_TEXT_RANGE range{};
     const bool reuse = layout != nullptr;
+    if (auto* p = diagnostics::cacheProbe)
+      p->layouts.lookup(reuse);
     if (!reuse) {
       auto t = display(shown);
       check(d.dw->CreateTextLayout(t.data(), UINT32(t.size()), d.font.Get(), w - insetForText, h, &layout));
@@ -677,7 +842,6 @@ struct Target : Renderer {
       return nullptr;
     bool oversized = tw > extent || th > extent;
     Area area{0, 0, tw, th};
-    bool retain = true;
     if (oversized) {
       // Draw the whole run when it is modest, so scrolling reuses it. Text can
       // be far larger than any texture. Then only draw the visible share.
@@ -685,9 +849,9 @@ struct Target : Renderer {
       if (!needed.bytes())
         return nullptr;
       const auto limit = textureLimit(d.gpu->GetFeatureLevel());
-      if (tw > limit || th > limit || area.bytes() > largeLabelBudget / 4)
+      if (tw > limit || th > limit || area.bytes() > reserveBytes / 4 ||
+          liveLargeBytes() + area.bytes() > hiddenBytes())
         area = needed;
-      retain = area.bytes() <= largeLabelBudget;
     }
     const unsigned fullWidth = tw, fullHeight = th;
     const unsigned cropX = area.left, cropY = area.top;
@@ -700,6 +864,8 @@ struct Target : Renderer {
     // subrectangle is copied. An oversized run keeps its own surface.
     Upload transient;
     auto& scratch = oversized ? transient : upload;
+    if (auto* p = diagnostics::cacheProbe; p && !oversized)
+      p->upload.lookup(scratch.width >= tw && scratch.height >= th);
     if (scratch.width < tw || scratch.height < th) {
       Upload next;
       auto capacity = [oversized](unsigned need, unsigned prior) {
@@ -789,17 +955,11 @@ struct Target : Renderer {
       ComPtr<ID3D11ShaderResourceView> view;
       check(d.gpu->CreateShaderResourceView(image.Get(), nullptr, &view));
       tile = area.tile();
-      if (!retain) {
-        if (auto* stats = diagnostics::recording())
-          stats->transientBytes += area.bytes();
-        transientView = std::move(view);
-        return transientView.Get();
-      }
-      while (!large.empty() && largeBytes + area.bytes() > largeLabelBudget)
-        forgetLarge(std::min_element(large.begin(), large.end(), [](const auto& a, const auto& b) {
-          return a.second.used < b.second.used;
-        }));
+      while (!large.empty() && largeBytes + area.bytes() > largeLabelLimit())
+        forgetOldestLarge();
       largeBytes += area.bytes();
+      if (auto* p = diagnostics::cacheProbe)
+        p->wide.lookup(false);
       auto& entry = large[n.id];
       entry = {std::move(key), fullWidth, fullHeight, area, std::move(view), frame};
       return entry.view.Get();
@@ -831,8 +991,8 @@ struct Target : Renderer {
     tile = {float(page.left), float(page.top), float(tw), float(th)};
     page.left += tw + 2;
     page.shelf = std::max(th, page.shelf);
-    page.used = frame;
     key.tile = tile;
+    page.filled += key.footprint();
     key.page = current;
     constexpr size_t layoutLimit = 64;
     if (labels.size() < layoutLimit && n.text.size() <= 256 &&
@@ -842,8 +1002,7 @@ struct Target : Renderer {
       key.layout = layout;
     if (index)
       *index = current;
-    labels.emplace(hash, std::move(key));
-    return page.view.Get();
+    return use(labels.emplace(hash, std::move(key))->second);
   }
   // Whether anything drawn in this logical rectangle can reach the clip. One
   // extra pixel covers antialiased edges.
@@ -946,34 +1105,56 @@ struct Target : Renderer {
     c->PSSetShader(d.ps.Get(), nullptr, 0);
     c->VSSetConstantBuffers(0, 1, d.constants.GetAddressOf());
     c->PSSetConstantBuffers(0, 1, d.constants.GetAddressOf());
+    // A failed frame skips the trim below, so catch up before counting anew.
+    trimCaches();
     ++frame;
+    drawnLabels = 0;
     auto clipFor = [&](const Element& n) {
       D3D11_RECT clip{0, 0, LONG(width), LONG(height)};
       if (n.clip) {
         auto b = *n.clip;
-        clip = {std::max(0L, std::lround(b.x * scale)),
-                std::max(0L, std::lround(b.y * scale)),
-                std::min(LONG(width), std::lround((b.x + b.w) * scale)),
-                std::min(LONG(height), std::lround((b.y + b.h) * scale))};
+        // Clamp first. A distant edge does not fit in an integer.
+        auto pixel = [&](float v, unsigned limit) {
+          return LONG(std::lround(std::clamp(v * scale, 0.f, float(limit))));
+        };
+        clip = {pixel(b.x, width), pixel(b.y, height), pixel(b.x + b.w, width), pixel(b.y + b.h, height)};
       }
       return clip;
     };
     prepared.clear();
     const auto queued = timings ? Timer::now() : Timer::time_point{};
+    // Mark every cached label first. Adding a missing one can then tell which
+    // pages this frame still needs.
+    constexpr auto missing = std::numeric_limits<size_t>::max();
+    bool complete = true;
     for (const auto& node : scene.nodes) {
       if (!node.visible || node.image || !node.paintText || node.text.empty() || node.bounds.w <= 0 ||
-          node.bounds.h <= 0 || node.bounds.w * scale > extent || node.bounds.h * scale > extent)
+          node.bounds.h <= 0)
+        continue;
+      // The text of a large element may still fit on a page.
+      const bool wide = node.bounds.w * scale > float(extent) || node.bounds.h * scale > float(extent);
+      if (wide && large.contains(node.id))
         continue;
       const auto clip = clipFor(node);
       if (clip.left >= clip.right || clip.top >= clip.bottom || !reaches(node.bounds, scale, clip))
         continue;
       Rect tile{};
-      size_t index = atlasPageLimit;
-      ComPtr<ID3D11ShaderResourceView> temporary;
-      label(node, scale, clip, tile, temporary, &index);
-      if (index < pages.size())
+      size_t index = missing;
+      if (cachedLabel(node, scale, tile, labelKey(node), nullptr, &index))
         prepared.push_back({&node, clip, tile, index, pages[index].generation});
+      else if (!wide) {
+        prepared.push_back({&node, clip, tile, missing, 0});
+        complete = false;
+      }
     }
+    if (!complete)
+      for (auto& entry : prepared) {
+        if (entry.page != missing)
+          continue;
+        label(*entry.node, scale, entry.clip, entry.tile, &entry.page);
+        if (entry.page != missing)
+          entry.generation = pages[entry.page].generation;
+      }
     if (timings)
       timings->assets += Timer::now() - queued;
     auto uploadQuad = [&](const Quad& quad) {
@@ -1014,7 +1195,7 @@ struct Target : Renderer {
     size_t cursor = 0;
     for (auto& n : scene.nodes) {
       const Prepared* ready = cursor < prepared.size() && prepared[cursor].node == &n ? &prepared[cursor++] : nullptr;
-      if (ready && pages[ready->page].generation != ready->generation)
+      if (ready && (ready->page >= pages.size() || pages[ready->page].generation != ready->generation))
         ready = nullptr;
       if (ready && timings)
         ++timings->preparedHits;
@@ -1135,18 +1316,16 @@ struct Target : Renderer {
       if (!inside)
         continue;
       auto prepare = timings ? Timer::now() : Timer::time_point{};
-      // Never retain an over-budget texture past its submission.
-      ComPtr<ID3D11ShaderResourceView> temporary;
       ID3D11ShaderResourceView* srv = nullptr;
       if (ready) {
         srv = pages[ready->page].view.Get();
         q.tile = ready->tile;
       } else
-        srv = n.image ? sprite(n.image, q.tile) : label(n, scale, clip, q.tile, temporary);
+        srv = n.image ? sprite(n.image, q.tile) : label(n, scale, clip, q.tile);
       if (n.role == Role::edit && n.text.empty() && (!n.placeholder.empty() || !n.accessibleName.empty())) {
         auto placeholder = n;
         placeholder.text = n.placeholder.empty() ? n.accessibleName : n.placeholder;
-        srv = label(placeholder, scale, clip, q.tile, temporary);
+        srv = label(placeholder, scale, clip, q.tile);
       }
       if (timings)
         timings->assets += Timer::now() - prepare;
@@ -1157,8 +1336,12 @@ struct Target : Renderer {
         bool simple = !n.image && !n.borderWidths && !n.corners && !n.gradient && q.radius == 0 && !q.border[3] &&
                       aligned(q.bounds.x) && aligned(q.bounds.y) && aligned(q.bounds.w) && aligned(q.bounds.h);
         // WARP can clear the opaque background without running a pixel
-        // shader. Restrict the remaining draw to the glyph tile.
-        if (simple && d.clearContext && q.opacity == 1 && q.color[3] == 1) {
+        // shader. Restrict the remaining draw to the glyph tile. Inner shadows
+        // are drawn afterwards and need the full clip.
+        const bool inset = std::any_of(n.shadows.begin(), n.shadows.end(), [](const auto& layer) {
+          return layer.inner;
+        });
+        if (simple && !inset && d.clearContext && q.opacity == 1 && q.color[3] == 1) {
           auto clampPixel = [](float v, LONG lo, LONG hi) {
             return LONG(std::clamp(v, float(lo), float(hi)));
           };
@@ -1183,8 +1366,6 @@ struct Target : Renderer {
       uploadQuad(q);
       c->PSSetShaderResources(0, 1, &srv);
       c->Draw(4, 0);
-      if (temporary)
-        c->PSSetShaderResources(0, 1, &unbound);
       if (timings)
         ++timings->drawCalls;
       for (const auto& layer : n.shadows) {
@@ -1209,13 +1390,27 @@ struct Target : Renderer {
     c->OMSetRenderTargets(0, nullptr, nullptr);
     if (capture)
       c->CopyResource(capture, texture.Get());
+    trimCaches();
+    if (auto* p = diagnostics::cacheProbe) {
+      p->atlas.retained(labels.size());
+      for (auto& page : pages)
+        p->atlas.bytes += size_t(extent) * page.height * 4;
+      p->wide.retained(large.size(), largeBytes);
+      p->images.retained(sprites.size(), spriteBytes);
+      p->upload.retained(size_t(upload.width != 0), size_t(upload.width) * upload.height * 4);
+      p->layouts.retained(std::count_if(labels.begin(), labels.end(), [](auto& item) {
+        return item.second.layout != nullptr;
+      }));
+      p->prepared.retained(prepared.size(), prepared.capacity() * sizeof(Prepared));
+    }
     if (auto probe = diagnostics::stress()) {
       ++probe->frames;
       probe->labels = std::max(probe->labels, labels.size());
       probe->spriteBytes = std::max(probe->spriteBytes, spriteBytes);
       probe->uploadBytes = std::max(probe->uploadBytes, size_t(upload.width) * upload.height * 4);
-      if (labels.size() > hostMetrics::labelLimit || sprites.size() > spriteCountLimit ||
-          spriteBytes > spriteByteBudget || probe->uploadBytes > spriteByteBudget)
+      const auto idle = idleSprites();
+      if (labels.size() > labelLimit() || idle.count > reserveSprites || idle.bytes > hiddenBytes() ||
+          pages.size() > pageLimit() || probe->uploadBytes > reserveBytes)
         throw std::runtime_error("renderer cache bound exceeded");
     }
     if (std::exchange(injectRemoval, false))

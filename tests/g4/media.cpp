@@ -1,3 +1,4 @@
+#include "../../src/core/caught.h"
 #include <gpui/image_frames.h>
 #include <gpui/text_frames.h>
 
@@ -52,7 +53,8 @@ std::vector<unsigned char> gif() {
 void over_limit(std::vector<unsigned char> payload, std::string_view reason) {
   try {
     decode_image(payload, {}, {4096, 3, 16});
-  } catch (const std::length_error& e) {
+  } catch (const std::length_error&) {
+    const auto& e = gpui::detail::caught<std::length_error>();
     REQUIRE(std::string_view(e.what()) == reason);
     return;
   }
@@ -89,7 +91,8 @@ PORT(938) {
   try {
     clipboard_png(bytes);
     REQUIRE(false);
-  } catch (const std::length_error& e) {
+  } catch (const std::length_error&) {
+    const auto& e = gpui::detail::caught<std::length_error>();
     REQUIRE(std::string(e.what()).find("canvas exceeds") != std::string::npos);
   }
 

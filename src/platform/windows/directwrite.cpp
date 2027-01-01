@@ -1,4 +1,5 @@
 #include "graphics_support.h"
+#include "../../cache_probe.h"
 #include <d2d1.h>
 #include "text_runs.h"
 #include <icu.h>
@@ -387,10 +388,23 @@ struct DirectText final : TextSystem {
   }
   std::unique_ptr<TextLayout> shape(const std::string& text, float width, bool wrap, float size, bool rtl) override {
     const Request request{text, width, size, wrap, rtl};
+    // A cheap index predicts the entry. Always compare the complete request.
+    const auto slot = (text.size() ^ (text.empty() ? 0u : static_cast<unsigned char>(text.front()))) % hot.size();
     {
       std::lock_guard guard(mutex);
-      if (auto hit = recent.find(request); hit != recent.end())
+      const auto last = hot[slot];
+      const bool predicted = last && last->first == request;
+      if (auto* p = diagnostics::cacheProbe)
+        p->predictor.lookup(predicted);
+      if (predicted) {
+        observe(true);
+        return std::make_unique<SharedLayout>(last->second);
+      }
+      if (auto hit = recent.find(request); hit != recent.end()) {
+        hot[slot] = &*hit;
+        observe(true);
         return std::make_unique<SharedLayout>(hit->second);
+      }
       if (auto hit = older.find(request); hit != older.end()) {
         auto entry = hit->second;
         // A full generation can still serve hits without retaining more data.
@@ -398,8 +412,10 @@ struct DirectText final : TextSystem {
           recent.insert(older.extract(hit));
           recentBytes += text.size();
         }
+        observe(true);
         return std::make_unique<SharedLayout>(std::move(entry));
       }
+      observe(false);
     }
     auto entry = std::make_shared<SharedLayout::Entry>(*factory.Get(), font.Get(), text, width, wrap, size, rtl);
     entry->layout.owner = face;
@@ -412,11 +428,15 @@ struct DirectText final : TextSystem {
       if (recent.contains(key) || older.contains(key))
         return std::make_unique<SharedLayout>(std::move(entry));
       if (!fits(text.size())) {
+        hot.fill(nullptr);
         expired = std::exchange(older, std::exchange(recent, {}));
         recentBytes = 0;
       }
-      if (recent.emplace(key, entry).second)
+      if (auto inserted = recent.emplace(key, entry); inserted.second) {
+        hot[slot] = &*inserted.first;
         recentBytes += text.size();
+        snapshot();
+      }
     }
     return std::make_unique<SharedLayout>(std::move(entry));
   }
@@ -443,6 +463,26 @@ struct DirectText final : TextSystem {
   using Generation = std::unordered_map<Request, std::shared_ptr<SharedLayout::Entry>, Hash>;
   std::mutex mutex;
   Generation recent, older;
+  // References survive rehash. Clear before rotating generations under mutex.
+  std::array<const Generation::value_type*, 16> hot{};
+  // Sample under the same lock as the lookup, without repeating the search.
+  void snapshot() const {
+    if (auto* p = diagnostics::cacheProbe) {
+      p->direct.retained(recent.size() + older.size());
+      p->predictor.retained(std::count_if(hot.begin(),
+                                          hot.end(),
+                                          [](auto ptr) {
+                                            return ptr != nullptr;
+                                          }),
+                            sizeof(hot));
+    }
+  }
+  void observe(bool hit) const {
+    if (auto* p = diagnostics::cacheProbe) {
+      p->direct.lookup(hit);
+      snapshot();
+    }
+  }
   size_t recentBytes = 0;
   bool fits(size_t bytes) const { return recent.size() < generationEntries && recentBytes + bytes <= generationBytes; }
 };

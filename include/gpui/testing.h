@@ -288,6 +288,7 @@ class TestWindow {
     Event e{Kind::modifiers_changed};
     e.control = value.ctrl;
     e.alt = value.alternate;
+    e.win = value.platform;
     e.shift = value.shifted;
     dispatch_event(e);
   }
@@ -297,6 +298,7 @@ class TestWindow {
     e.control = mods.ctrl;
     e.shift = mods.shifted;
     e.alt = mods.alternate;
+    e.win = mods.platform;
     dispatch_event(e);
   }
   void simulate_mouse_down(Point p, unsigned button = 1, Modifiers mods = {}) {
@@ -349,7 +351,7 @@ class TestWindow {
     if (!view)
       return;
     if (event.kind == Kind::modifiers_changed || event.kind == Kind::key_down || event.kind == Kind::key_up)
-      held = {event.control, event.shift, event.alt};
+      held = {event.control, event.shift, event.alt, event.win};
 
     auto prior = frame.window.focus;
     bool fire = activation.feed(event, prior);
@@ -774,13 +776,12 @@ class TestAppContext {
   }
 #endif
   void dispatch_keystroke(TestWindow& w, Stroke k) {
-    if (k.win)
-      throw std::invalid_argument("reserved Windows modifier");
     Event key{Kind::key_down};
     key.code = k.key;
     key.control = k.ctrl;
     key.shift = k.shift;
     key.alt = k.alt;
+    key.win = k.win;
     w.dispatch_event(key);
     key.kind = Kind::key_up;
     if (w.is_open())

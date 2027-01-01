@@ -1,7 +1,7 @@
 #pragma once
 #include <gpui/frame.h>
 
-#include <unordered_set>
+#include <unordered_map>
 namespace gpui {
 // Per-window retained scenes. A mount is unique within a frame. Different
 // mounts of one model share its invalidation but never its interaction state.
@@ -23,6 +23,8 @@ class SceneCache {
  private:
   struct CachedEntry : Entry {
     std::vector<App::Dependency> dependencies;
+    std::vector<EntityId> rendered;
+    uint64_t generation = 0;
     bool current() const {
       return std::all_of(dependencies.begin(), dependencies.end(), [](const auto& dep) {
         return dep.current();
@@ -31,28 +33,50 @@ class SceneCache {
   };
   using Records = std::map<Id, std::shared_ptr<const CachedEntry>>;
   Records published, building;
+  // The view being painted. It keeps the reads of nested views, which are not
+  // drawn again when it is reused.
+  CachedEntry* painting = nullptr;
+  static void append(std::vector<EntityId>& ids, const std::vector<EntityId>& more) {
+    ids.insert(ids.end(), more.begin(), more.end());
+  }
   std::shared_ptr<App::WindowReads> tracked;
   std::weak_ptr<void> registry;
-  std::unordered_set<Id> changed;
+  uint64_t generation = 0;
+  struct Invalidation {
+    uint64_t generation;
+    bool pending = false;
+  };
+  std::unordered_map<Id, Invalidation> changed;
 
  public:
   size_t size() const { return published.size(); }
-  void invalidate(Id model) { changed.insert(model); }
+  void invalidate(Id model) { changed[model] = {++generation}; }
   void abandon() { building.clear(); }
   void commit() {
     if (tracked) {
       App::WindowReads next;
       for (auto& [_, entry] : building) {
-        auto id = entry->context.model;
-        if (!entry->reads.empty())
-          next.rendered.push_back({size_t(id & UINT32_MAX), id >> 32});
-        next.read.insert(next.read.end(), entry->reads.begin(), entry->reads.end());
+        append(next.rendered, entry->rendered);
+        append(next.read, entry->reads);
       }
       *tracked = std::move(next);
     }
+    // Retain late invalidations only while a published mount still predates them.
+    if (!changed.empty()) {
+      for (const auto& [_, entry] : building) {
+        auto it = changed.find(entry->context.model);
+        if (it != changed.end() && entry->generation < it->second.generation)
+          it->second.pending = true;
+      }
+      for (auto it = changed.begin(); it != changed.end();) {
+        if (std::exchange(it->second.pending, false))
+          ++it;
+        else
+          it = changed.erase(it);
+      }
+    }
     published.swap(building);
     building.clear();
-    changed.clear();
   }
   void clear() {
     abandon();
@@ -88,21 +112,29 @@ class SceneCache {
       throw std::invalid_argument("duplicate scene mount");
     auto it = published.find(mount);
     std::shared_ptr<const CachedEntry> entry;
-    if (it != published.end() && !changed.contains(context.model) && it->second->context == context &&
-        it->second->current())
+    const auto invalidation = changed.find(context.model);
+    if (it != published.end() &&
+        (invalidation == changed.end() || it->second->generation >= invalidation->second.generation) &&
+        it->second->context == context && it->second->current())
       entry = it->second;
     else {
       auto next = std::make_shared<CachedEntry>();
       next->context = context;
+      next->generation = generation;
       auto paint = [&] {
         render(next->scene, next->subscriptions);
       };
       if (app) {
         auto previous = std::exchange(app->dependencies, &next->dependencies);
+        auto outer = std::exchange(painting, next.get());
         detail::ScopeExit restore{[&] {
           app->dependencies = previous;
+          painting = outer;
         }};
-        next->reads = app->accessed(paint);
+        auto reads = app->accessed(paint);
+        if (!reads.empty())
+          next->rendered.push_back({size_t(context.model & UINT32_MAX), context.model >> 32});
+        append(next->reads, reads);
       } else
         paint();
       next->scene.prepare();
@@ -112,6 +144,10 @@ class SceneCache {
     if (app && app->dependencies)
       for (const auto& dep : entry->dependencies)
         app->depend(dep);
+    if (app && painting) {
+      append(painting->rendered, entry->rendered);
+      append(painting->reads, entry->reads);
+    }
     copy = entry->scene;
     const float factor = std::clamp(opacity, 0.f, 1.f);
     if (factor != 1)

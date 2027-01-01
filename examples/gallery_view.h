@@ -934,7 +934,7 @@ struct Gallery : View, std::enable_shared_from_this<Gallery> {
       Tick period{};
       for (auto& frame : frames)
         period += frame.duration;
-      auto time = elapsed % period;
+      auto time = period > Tick{} ? elapsed % period : Tick{};
       for (auto& frame : frames) {
         if (time < frame.duration) {
           image({contentInset, y + 65, std::min(width, 242.f), 242}, frame.image);

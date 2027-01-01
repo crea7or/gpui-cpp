@@ -313,6 +313,13 @@ struct PreparedInsertion {
   virtual ~PreparedInsertion() = default;
   virtual void publish() noexcept = 0;
 };
+namespace detail {
+inline std::unique_ptr<TextLayout> require_layout(std::unique_ptr<TextLayout> layout) {
+  if (!layout)
+    throw std::logic_error("missing layout");
+  return layout;
+}
+}  // namespace detail
 struct TextSystem {
   TextSystem() = default;
 
@@ -324,6 +331,14 @@ struct TextSystem {
 
  public:
   virtual ~TextSystem() = default;
+  // Consumers that need a usable layout must check before caching or changing state.
+  std::unique_ptr<TextLayout> checked_shape(
+      const std::string& text, float width, bool wrap, float size = uiDefaults::fontSize, bool rtl = false) {
+    return detail::require_layout(shape(text, width, wrap, size, rtl));
+  }
+  std::unique_ptr<TextLayout> checked_shape_styled(const ShapingRequest& request) {
+    return detail::require_layout(shape_styled(request));
+  }
   // Printable ASCII without wrapping uses one font and a fixed line height.
   virtual bool uniform_ascii_rows() const noexcept { return false; }
   virtual std::unique_ptr<TextLayout> shape_styled(const ShapingRequest& request) {
@@ -335,7 +350,7 @@ struct TextSystem {
   virtual std::unique_ptr<PreparedInsertion> prepare_insert(TextLayout&, size_t, const std::string&) { return {}; }
   virtual uint64_t font_revision() const noexcept { return 0; }
   std::unique_ptr<TextLayout> shape_line(const std::string& text, float size = uiDefaults::fontSize, bool rtl = false) {
-    return shape(text, 1000000.f, false, size, rtl);
+    return checked_shape(text, 1000000.f, false, size, rtl);
   }
   float layout_width(const std::string& text, float size = uiDefaults::fontSize) {
     return shape_line(text, size)->width();
@@ -435,9 +450,9 @@ inline size_t layout_hash(const ShapingRequest& key) noexcept {
 }  // namespace detail
 
 // Per-window cache. The caller owns the text system and clears after font
-// changes. The default cache keeps the most recent layouts and every layout
-// that is still in use elsewhere, so a long document finds all its paragraphs
-// again. An explicit capacity is a strict limit, and zero disables the cache.
+// changes. The default cache favors externally held layouts up to a hard
+// entry ceiling. Eviction never invalidates an existing shared handle.
+// An explicit capacity is a strict limit, and zero disables the cache.
 class LayoutCache {
  public:
   using Value = std::shared_ptr<const TextLayout>;
@@ -477,6 +492,7 @@ class LayoutCache {
   size_t limit;
   bool strict;
   uint64_t revision = 0;
+  detail::CacheLoads loads;
   Items items;  // The most recent layout comes first.
   std::unordered_set<Entry, Hash, Equal> index;
 
@@ -486,7 +502,9 @@ class LayoutCache {
   void trim() {
     for (int i = 0; i < 2 && items.size() > limit; ++i) {
       const auto last = std::prev(items.end());
-      if (!strict && last->value.use_count() > 1) {
+      // External handles keep their layout alive even after eviction.
+      constexpr size_t maxPinned = 4096;
+      if (!strict && items.size() <= maxPinned && last->value.use_count() > 1) {
         items.splice(items.begin(), items, last);
       } else {
         index.erase(last);
@@ -516,6 +534,8 @@ class LayoutCache {
   void clear() {
     index.clear();
     items.clear();
+    if (index.bucket_count() / 4 > limit)
+      decltype(index){}.swap(index);
   }
   Value shape(std::string text, float width, bool wrap = true, float size = uiDefaults::fontSize, bool rtl = false) {
     return styled(std::move(text), width, wrap, size, rtl, {});
@@ -526,7 +546,7 @@ class LayoutCache {
       revision = system.font_revision();
     }
     if (!limit)
-      return system.shape_styled({text, width, wrap, size, rtl, runs});
+      return system.checked_shape_styled({text, width, wrap, size, rtl, runs});
     Key key{std::move(text), width, size, wrap, rtl, std::move(runs)};
     const auto code = detail::layout_hash({key.text, key.width, key.wrap, key.size, key.rtl, key.runs});
     if (const auto found = index.find(Probe{key, code}); found != index.end()) {
@@ -536,7 +556,13 @@ class LayoutCache {
       trim();
       return value;
     }
-    Value value = system.shape_styled({key.text, width, wrap, size, rtl, key.runs});
+    Value value = loads.load(
+        [&] {
+          return system.checked_shape_styled({key.text, width, wrap, size, rtl, key.runs});
+        },
+        [&] {
+          return index.contains(Probe{key, code});
+        });
     if (limit) {
       items.push_front({std::move(key), value, code});
       try {
@@ -613,12 +639,32 @@ class TextClient {
   struct State {
     std::string text;
     TextRange selected;
+    bool reversed = false;
+    size_t active() const { return reversed ? selected.first : selected.last; }
   };
   State current;
   std::optional<std::pair<size_t, size_t>> protectedEnds;
   std::optional<State> original;
   std::optional<TextRange> marked;
-  std::vector<State> undoStack, redoStack;
+  // One undo or redo step. It replaces length bytes at first of the text it
+  // applies to, then restores the selection.
+  struct Edit {
+    size_t first = 0, length = 0;
+    std::string text;
+    TextRange selected;
+    bool reversed = false;
+  };
+  std::vector<Edit> undoStack, redoStack;
+  // How a further edit extends the latest undo step. The text is set only if
+  // the step has to restore more of it.
+  struct Extension {
+    size_t first = 0, length = 0;
+    std::optional<std::string> text;
+  };
+  Extension extend_step(TextRange range, size_t inserted) const;
+  Edit composition_step() const;
+  void record(Edit step) noexcept;
+  bool replay(std::vector<Edit>& from, std::vector<Edit>& to);
   bool grouping = false, grouped = false;
   TextSystem& system;
   float width;
@@ -640,6 +686,14 @@ class TextClient {
   TextClient(TextSystem&, float width, std::string text = {});
   const std::string& text() const { return current.text; }
   TextRange selection() const { return current.selected; }
+  bool selection_reversed() const { return current.reversed; }
+  size_t selection_anchor() const { return current.reversed ? current.selected.last : current.selected.first; }
+  size_t selection_head() const { return current.active(); }
+  // Preserve the active end while keeping selection() in ascending byte order.
+  void select_with_anchor(size_t anchor, size_t head) {
+    select({std::min(anchor, head), std::max(anchor, head)});
+    current.reversed = head < anchor;
+  }
   auto composition() const { return marked; }
   void select(TextRange);
   void begin_edit_group() noexcept {
@@ -681,12 +735,12 @@ class TextClient {
   std::string selected_text() const {
     return current.text.substr(current.selected.first, current.selected.last - current.selected.first);
   }
-  Rect caret() const { return layout->caret(current.selected.last); }
+  Rect caret() const { return layout->caret(selection_head()); }
   size_t hit(float x, float y) const { return layout->hit(x, y); }
   Rect bounds() const { return layout->bounds(); }
   std::vector<Rect> selection_bounds(TextRange range) const { return layout->selection(range.first, range.last); }
   void resize(float next) {
-    auto replacement = system.shape(current.text, next, true);
+    auto replacement = system.checked_shape(current.text, next, true);
     width = next;
     layout = std::move(replacement);
   }
@@ -764,19 +818,23 @@ class EntityInputHandler {
     });
   }
   std::optional<Rect> ime_candidate_bounds(App& app, bool reversed = false) const {
-    auto selection = selected_text_range(app);
+    auto selection = query(app, [](const TextClient& c) {
+      return std::pair{c.selected_utf16(), c.selection_reversed()};
+    });
     if (!selection)
       return {};
-    return compute_ime_candidate_bounds(
-        marked_text_range(app), *selection, reversed, [&](TextRange range) -> std::optional<Rect> {
-          try {
-            return bounds_for_range(app, range);
-          } catch (const std::out_of_range&) {
-            return {};
-          } catch (const std::invalid_argument&) {
-            return {};
-          }
-        });
+    return compute_ime_candidate_bounds(marked_text_range(app),
+                                        selection->first,
+                                        reversed || selection->second,
+                                        [&](TextRange range) -> std::optional<Rect> {
+                                          try {
+                                            return bounds_for_range(app, range);
+                                          } catch (const std::out_of_range&) {
+                                            return {};
+                                          } catch (const std::invalid_argument&) {
+                                            return {};
+                                          }
+                                        });
   }
   bool accepts_text_input(App& app) const {
     return query(app,

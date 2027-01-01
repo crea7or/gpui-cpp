@@ -1,3 +1,4 @@
+#include "../../src/core/caught.h"
 #include <gpui/clipboard.h>
 #include <gpui/image_request.h>
 #include <gpui/shortcut_scope.h>
@@ -153,7 +154,8 @@ PORT(1062) {
   Visual v;
   try {
     v.app.simulate_keystrokes(*v.w, "a ctrl-BadKey b");
-  } catch (const std::invalid_argument& e) {
+  } catch (const std::invalid_argument&) {
+    const auto& e = gpui::detail::caught<std::invalid_argument>();
     REQUIRE(std::string_view(e.what()).find("ctrl-BadKey") != std::string_view::npos);
     REQUIRE(v.pad->keys == "DU");
     return;
@@ -295,7 +297,8 @@ PORT(1088) {
   v.w->simulate_close();
   try {
     (void)v.app.from_window(0);
-  } catch (const std::logic_error& e) {
+  } catch (const std::logic_error&) {
+    const auto& e = gpui::detail::caught<std::logic_error>();
     REQUIRE(std::string_view(e.what()).find(std::to_string(v.w->window_id())) != std::string_view::npos);
     return;
   }

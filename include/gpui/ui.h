@@ -227,7 +227,7 @@ enum class HoverMode { direct, descendants };
 enum class WhiteSpace { preserve, normal, nowrap, preLine };
 struct Image {
   static constexpr int maxEdge = 8192;
-  static constexpr int maxPixels = 4194304;
+  static constexpr int maxPixels = 16 * 1024 * 1024;
   static constexpr size_t maxBytes = size_t(maxPixels) * 4;
   const unsigned width, height;
   const std::vector<unsigned char> bgra;
@@ -374,8 +374,8 @@ struct InlineMetrics {
   bool operator==(const InlineMetrics&) const = default;
 };
 struct TextRun {
-  size_t first, last;  // UTF-8 bytes, half-open
-  float size = uiDefaults::fontSize;
+  size_t first, last;                 // UTF-8 bytes, half-open
+  float size = uiDefaults::fontSize;  // Zero keeps the size of the surrounding text.
   bool bold = false, italic = false, strike = false, underline = false;
   std::string family = {};
   std::vector<FontFeature> features = {};
@@ -1018,6 +1018,39 @@ struct PrimitiveCounts {
   size_t total() const { return quads + shadows + underlines + images + text; }
 };
 namespace detail {
+// A user loader can call the same cache before the original miss is published.
+// Only probe the key again if another load actually completed in between.
+class CacheLoads {
+  size_t completed = 0;
+
+ public:
+  template <class Load, class Contains>
+  auto load(Load&& make, Contains&& contains) {
+    const auto before = completed;
+    auto value = make();
+    if (completed != before && contains())
+      throw std::logic_error("recursive cache insertion");
+    ++completed;
+    return value;
+  }
+};
+// Decorative labels may share a control's ID and never own its input path.
+inline bool is_control(const Element& e) {
+  return e.id && e.role != Role::label;
+}
+inline bool can_focus(const Element& e) {
+  return is_control(e) && e.visible && e.focusable && !e.ariaDisabled;
+}
+inline auto find_control(auto& nodes, Id id) {
+  if (!id)
+    return nodes.end();
+  return std::find_if(nodes.begin(), nodes.end(), [id](const Element& e) {
+    return e.id == id && is_control(e);
+  });
+}
+inline bool hit_bounds(const Element& e, float x, float y) {
+  return e.visible && e.hitTest && e.bounds.contains(x, y) && (!e.clip || e.clip->contains(x, y));
+}
 // Finds elements by id without scanning the scene for each one. Ids are often
 // already in order, which makes this cheap to build for every frame.
 class IdIndex {
@@ -1154,11 +1187,8 @@ struct Scene {
   const Element* hit_element(float, float) const&& = delete;
   Id hit(float x, float y) const;
   WindowControl hit_control(float x, float y) const {
-    auto id = hit(x, y);
-    if (id)
-      for (auto& element : nodes)
-        if (element.id == id)
-          return element.control;
+    if (auto node = detail::find_control(nodes, hit(x, y)); node != nodes.end())
+      return node->control;
     return WindowControl::client;
   }
   void prepare();
@@ -1251,6 +1281,7 @@ struct Event {
   };
   std::optional<Scroll> scroll = {};
   std::vector<std::string> files = {};
+  bool win = false;
   bool is_focusing() const {
     return (kind == Kind::down || kind == Kind::up) && (!code || code == static_cast<unsigned>(MouseButton::left));
   }
@@ -1339,7 +1370,7 @@ struct Event {
     return "unknown";
   }
   bool keyboard_click() const {
-    return !control && !alt && !shift && kind == Kind::key_down &&
+    return !win && !control && !alt && !shift && kind == Kind::key_down &&
            (code == uiDefaults::enterKey || code == uiDefaults::spaceKey);
   }
 };
@@ -1454,8 +1485,8 @@ class KeyboardActivation {
       armed = 0;
     if (e.kind != Kind::key_up)
       return false;
-    bool fire =
-        armed && (e.code == uiDefaults::enterKey || e.code == uiDefaults::spaceKey) && !e.control && !e.alt && !e.shift;
+    bool fire = armed && (e.code == uiDefaults::enterKey || e.code == uiDefaults::spaceKey) && !e.win && !e.control &&
+                !e.alt && !e.shift;
     armed = 0;
     return fire;
   }
@@ -1607,19 +1638,15 @@ struct Window {
   std::optional<Cursor> windowCursor;
   void set_window_cursor_style(std::optional<Cursor> style) { windowCursor = style; }
   void set_cursor_style(Cursor style, Id hitbox) {
-    for (auto& item : scene.nodes)
-      if (item.id == hitbox) {
-        item.cursor = style;
-        return;
-      }
+    if (auto node = detail::find_control(scene.nodes, hitbox); node != scene.nodes.end()) {
+      node->cursor = style;
+      return;
+    }
     throw std::out_of_range("unknown cursor hitbox");
   }
   std::optional<Cursor> cursor_style_at(Point p) const {
-    auto id = scene.hit(p.x, p.y);
-    if (id)
-      for (auto& item : scene.nodes)
-        if (item.id == id)
-          return item.cursor;
+    if (auto node = detail::find_control(scene.nodes, scene.hit(p.x, p.y)); node != scene.nodes.end())
+      return node->cursor;
     return windowCursor;
   }
   std::shared_ptr<ImageCache> images;
@@ -1673,9 +1700,7 @@ struct Window {
   std::unordered_map<Id, std::any> retained;
   template <class T>
   T& state(Id id) {
-    if (!id || !std::any_of(scene.nodes.begin(), scene.nodes.end(), [&](const Element& n) {
-          return n.id == id && n.role != Role::label;
-        }))
+    if (detail::find_control(scene.nodes, id) == scene.nodes.end())
       throw std::out_of_range("unknown interactive key");
     return std::any_cast<T&>(retained.try_emplace(id, std::in_place_type<T>).first->second);
   }
@@ -1770,9 +1795,7 @@ struct Window {
     for (Id id = target; id;) {
       if (++depth > scene.nodes.size())
         throw std::logic_error("cyclic focus path");
-      auto node = std::find_if(scene.nodes.begin(), scene.nodes.end(), [&](auto& n) {
-        return n.id == id;
-      });
+      auto node = detail::find_control(scene.nodes, id);
       if (node == scene.nodes.end())
         break;
       if (!node->keyContext.empty())
@@ -1957,11 +1980,11 @@ struct Window {
   bool on_a11y_action(Id target, AccessibleAction action, double value) {
     if (!accessibilityEnabled)
       return false;
-    for (auto& n : scene.nodes)
-      if (n.id == target && !n.ariaDisabled && n.visible) {
-        auto fn = n.onAccessibility;
-        return fn && fn(action, value);
-      }
+    auto node = detail::find_control(scene.nodes, target);
+    if (node != scene.nodes.end() && !node->ariaDisabled && node->visible) {
+      auto fn = node->onAccessibility;
+      return fn && fn(action, value);
+    }
     return false;
   }
   std::string debug_a11y_tree_json() const;
@@ -2101,19 +2124,17 @@ struct Window {
     output.nodes.back().debugSelector = std::move(name);
   }
   void set_tooltip(Id key, std::string labelText) {
-    for (auto& n : scene.nodes)
-      if (n.id == key) {
-        n.help = std::move(labelText);
-        return;
-      }
+    if (auto node = detail::find_control(scene.nodes, key); node != scene.nodes.end()) {
+      node->help = std::move(labelText);
+      return;
+    }
     throw std::out_of_range("unknown tooltip owner");
   }
   void set_key_context(Id key, std::string context) {
-    for (auto& n : scene.nodes)
-      if (n.id == key) {
-        n.keyContext = std::move(context);
-        return;
-      }
+    if (auto node = detail::find_control(scene.nodes, key); node != scene.nodes.end()) {
+      node->keyContext = std::move(context);
+      return;
+    }
     throw std::out_of_range("unknown context owner");
   }
   Size viewport_size() const { return {viewport.w, viewport.h}; }
@@ -2228,16 +2249,14 @@ inline bool FocusHandle::dispatch_action(Id action, Window& w) const {
 }
 inline std::optional<int> FocusHandle::tab_index(const Window& w) const {
   if (is_rendered(w))
-    for (auto& n : w.scene.nodes)
-      if (n.id == id)
-        return n.tabIndex;
+    if (auto node = detail::find_control(w.scene.nodes, id); node != w.scene.nodes.end())
+      return node->tabIndex;
   return {};
 }
 inline bool FocusHandle::tab_stop(const Window& w) const {
   if (is_rendered(w))
-    for (auto& n : w.scene.nodes)
-      if (n.id == id)
-        return n.tabStop;
+    if (auto node = detail::find_control(w.scene.nodes, id); node != w.scene.nodes.end())
+      return node->tabStop;
   return false;
 }
 inline bool FocusHandle::is_rendered(const Window& w) const {
@@ -2468,11 +2487,27 @@ struct ElementTree {
   Element root;
   std::vector<ElementTree> children = {};
   void paint(Scene& target, Id parent = 0) const {
-    auto copy = root;
-    copy.parent = parent;
-    target.add(std::move(copy));
-    for (auto& c : children)
-      c.paint(target, root.role == Role::label ? parent : root.id);
+    // Keep one Element copy on the stack even for deeply nested components.
+    const auto* node = this;
+    std::vector<std::pair<const ElementTree*, Id>> pending;
+    for (;;) {
+      auto copy = node->root;
+      copy.parent = parent;
+      target.add(std::move(copy));
+      if (!node->children.empty()) {
+        if (node->root.role != Role::label)
+          parent = node->root.id;
+        for (size_t i = node->children.size(); i > 1; --i)
+          pending.emplace_back(&node->children[i - 1], parent);
+        node = &node->children.front();
+      } else {
+        if (pending.empty())
+          break;
+        node = pending.back().first;
+        parent = pending.back().second;
+        pending.pop_back();
+      }
+    }
   }
 };
 class RenderOnce {

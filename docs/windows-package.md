@@ -25,7 +25,7 @@ Use `gpui/layout.h` for responsive layout. A container query receives the availa
 
 An animating View receives monotonic millisecond ticks. Set `animating()` to false to stop scheduling. A key callback returning true consumes the key before translation. Composition and focused native editors retain input priority. Use `WindowOptions` for initial screen position and track limits in native pixels. Drag height is logical. A nonempty notification requests a shell balloon. Clear it to remove the tray icon.
 
-Label runs use ordered, nonoverlapping UTF-8 byte ranges. For a multiline native EDIT use `Role::edit` with `wrap=true` and CRLF line endings. Both editor modes expose UI Automation Value and Text ranges. Multiline snapshots combine EDIT positions with DirectWrite caret geometry. Switching editor modes recreates the native control and resets native undo history. GIF decoding accepts up to 512 frames and 16,777,216 total canvas pixels. The source byte limit is 16 MiB.
+Label runs use ordered, nonoverlapping UTF-8 byte ranges. For a multiline native EDIT use `Role::edit` with `wrap=true`. Both LF and CRLF are accepted. EDIT and UI Automation expose native CRLF text and UTF-16 positions. Unedited lines retain their model endings when the user types. Both editor modes expose UI Automation Value and Text ranges. Multiline snapshots combine EDIT positions with DirectWrite caret geometry. Switching editor modes recreates the native control and resets native undo history. GIF decoding accepts up to 512 frames and 16,777,216 total canvas pixels. The source byte limit is 16 MiB.
 
 The Windows build resolves grapheme breaks from system ICU at runtime. Backspace, Delete and replacement of partial selections in the single-line EDIT use these boundaries and preserve native undo. Without ICU, native deletion protects surrogate pairs only. DirectWrite still supplies shaping clusters. Complex emoji editing needs verification on older builds.
 
@@ -39,7 +39,7 @@ FontCatalog keeps resolved faces alive and assigns local IDs within one catalog.
 
 Use Host::open from the active UI thread to queue another view. QuitMode::explicitRequest keeps the queue alive when all windows close. Call Host::quit on the UI thread to end the session. The default quits on last close. Keep captures and model owners alive through View::closed. A frame waker created with DesktopWindow::frame_waker can post from a worker and expires with the window.
 
-Layout grid positions start at zero. Explicit positions take precedence over automatic placement. Use ListViewport::invalidate when measurement inputs other than width change. TextClient methods ending in utf16 take Windows code units. TextLayout lines and shaped clusters use UTF-8 byte offsets. Invalid surrogate splits and incomplete cluster selections fail. Use TestSession for deterministic in-process layout and input checks. The WIC decoder selects known container signatures. Limits may reduce the existing dimension and byte ceilings. SpriteAtlas publishes CPU pixel snapshots, and a full atlas invalidates prior tiles.
+Layout grid positions start at zero. Explicit positions take precedence over automatic placement. Use ListViewport::invalidate when measurement inputs other than width change. TextClient methods ending in utf16 take Windows code units. TextLayout lines and shaped clusters use UTF-8 byte offsets. Invalid surrogate splits and incomplete cluster selections fail. Use TestSession for deterministic in-process layout and input checks. The WIC decoder selects known container signatures. Limits may reduce the existing dimension and byte ceilings. SpriteAtlas publishes CPU pixel snapshots. Tiles that do not fit on its page own their pixels until they are removed. Use set_overflow_limit to drop the least recently requested ones above a byte limit, and check valid before reusing a tile.
 
 ## Custom views and lifetime
 
@@ -59,13 +59,15 @@ Windows editing defaults to a native single-line control while focused. Enable w
 
 ## Textures and rendering
 
+Layout uses explicit traversal stacks for intrinsic sizing, arrangement and scene composition. There is no fixed layout depth limit. Working memory grows with the number of active containers. This does not change the stack requirements of user callbacks or recursive copies and destruction of deeply nested value trees.
+
 Use `rasterize_path` with pixel coordinates, an RGB color and a sequence of move, line, quadratic, cubic and close commands. A positive stroke width accepts open contours. Zero fills closed contours with the alternating fill rule. Commands are limited to 65,536. The worker returns immutable premultiplied BGRA pixels. Use `masked_image` for the alpha of a same-size bitmap.
 
-Use decode_png for PNG bytes and rasterize_svg for trusted, self-contained SVG icons. The latter uses a private WARP device and Direct2D device context 5. It requires Windows SVG support even when the final frame is rendered by hardware. The task browser retains its selection color if the icon is unavailable. External references and document type declarations are unsupported. This interface is for bundled artwork and does not sanitize untrusted XML.
+Use decode_png for PNG bytes and rasterize_svg for trusted, self-contained SVG icons. The latter uses a private WARP device and Direct2D device context 5. It requires Windows SVG support even when the final frame is rendered by hardware. The task browser retains its selection color if the icon is unavailable. Local `use` references to paths, rectangles, circles, ellipses, lines, polygons and polylines are supported. External references and document type declarations are unsupported. This interface is for bundled artwork and does not sanitize untrusted XML.
 
-The PNG input limit is 16 MiB and the SVG source limit is 1 MiB. Both return immutable premultiplied BGRA8 data with at most 4,194,304 pixels and at most 8,192 pixels per dimension. Use Task::start_for to decode owned bytes away from the UI thread. Cancellation discards stale results. The codec itself may run to completion.
+The PNG input limit is 16 MiB and the SVG source limit is 1 MiB. Both return immutable premultiplied BGRA8 data with at most 16,777,216 pixels and at most 8,192 pixels per dimension. Use Task::start_for to decode owned bytes away from the UI thread. Cancellation discards stale results. The codec itself may run to completion.
 
-Set Element::image on a dedicated element. Make fillOpacity zero to expose the layers below transparent pixels. The texture scales to the element bounds with nearest-neighbor sampling. Rounded corners and rectangular clipping apply to the result. The GPU texture cache uses FIFO eviction at 128 entries or 16 MiB per target. This budget excludes application-owned pixel data, the text atlas and upload surfaces. Device loss and memory pressure clear the GPU cache. Resizing retains device-owned resources.
+Set Element::image on a dedicated element. Make fillOpacity zero to expose the layers below transparent pixels. The texture scales to the element bounds with nearest-neighbor sampling. Rounded corners and rectangular clipping apply to the result. The GPU texture cache keeps every image that is on screen. It uses at most half of the graphics memory that is available to the process, as reported by Windows, and evicts the least recently used images above that. It keeps up to 128 images that left the screen, in 16 MiB or the size of the window, whichever is larger. These amounts exclude application-owned pixel data, the text atlas and upload surfaces. Device loss and memory pressure clear the GPU cache. Resizing retains device-owned resources.
 
 ### Additional Windows interfaces
 
@@ -114,7 +116,8 @@ to compose_bounds (see examples/supplied_bounds.cpp). Supply one rectangle per
 element in traversal order. Keep focus handles alive through frame submission.
 
 Use TextSystem::shape_styled for styled measurements. Custom systems must
-implement styled runs explicitly. Keep font_revision current when font data
+implement styled runs explicitly. A run whose size is zero uses the requested
+size. Keep font_revision current when font data
 changes. A prepared insertion must leave the live layout untouched until
 publish, which cannot throw. Bracket related changes with begin_edit_group
 and end_edit_group to undo them together.

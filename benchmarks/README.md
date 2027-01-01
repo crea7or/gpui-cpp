@@ -14,6 +14,26 @@ cmake --build build/bench --target benchmarks --parallel 4
 ./build/bench/task_benchmark.exe --reference-split
 ```
 
+## Cache retention on Windows
+
+Build `cache_cost` with the Release options above. Each invocation starts with a fresh process. The CPU probe uses Windows text, image and font services. The two graphics probes require the indicated adapter.
+
+```powershell
+cmake --build build/bench --target cache_cost --parallel 4
+foreach ($mode in 'cpu','hardware','warp') {
+    ./build/bench/cache_cost.exe $mode > "build/bench/cache-$mode.csv"
+    if ($LASTEXITCODE) { throw $mode }
+}
+```
+
+The probe uses production defaults. It varies working sets and request order, including scans, decreasing keys, zoom changes, inactive frames, invalidation and regrowth. GPU workloads include variable-height scrolling, changing dashboard text and split-view resizing. Replayed dense scenes must match their original pixels across reuse and trim.
+
+- `hits` and `misses` count requests in that phase, using internal lookups or observed loader calls. A zero denominator means no lookup was measured. Prepared draws count valid within-frame bindings, including freshly uploaded tiles. Count those separately from cross-frame label hits.
+- `entries` records the final occupancy or the number of live logical keys. For the label atlas the count is labels and the byte figure covers their shared pages.
+- `payload_bytes` is the known logical payload or capacity in bytes. Zero may indicate opaque storage. Texture sizes exclude pitch, driver overhead and deferred release. Some payloads are shared with callers.
+- `group_live_delta` is the live CRT block-size change from the start of the enclosing scenario, measured through the executable's replacement C++ allocation operators. This includes harness state created inside that scope. Related rows share the same value. For example, layouts can share DirectWrite objects and plans share a scope with frame text. Compare phases within a scenario, never sum rows.
+- `process_private` is the current process commit in bytes, including SDKs, other live allocations and allocator reserves. It can stay elevated after logical eviction. Run timing benchmarks separately.
+
 The optional `architecture_cost` executable takes one scenario per process. Run it from the same Release tree.
 
 ```powershell

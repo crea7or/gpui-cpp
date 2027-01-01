@@ -1,3 +1,4 @@
+#include "../../core/caught.h"
 #include <array>
 #define NOMINMAX
 #include <windows.h>
@@ -246,6 +247,58 @@ struct Editor {
     int length = GetWindowTextW(handle, data.data(), static_cast<int>(data.size()));
     return utf8({data.data(), size_t(length)});
   }
+  static std::wstring nativeLines(std::wstring text, bool multiline) {
+    if (!multiline || text.find(L'\n') == text.npos)
+      return text;
+    std::wstring result;
+    result.reserve(text.size());
+    for (auto ch : text) {
+      if (ch == L'\n' && (result.empty() || result.back() != L'\r'))
+        result += L'\r';
+      result += ch;
+    }
+    return result;
+  }
+  std::wstring nativeText(const std::string& text) const {
+    return nativeLines(display(text), (GetWindowLongW(handle, GWL_STYLE) & ES_MULTILINE) != 0);
+  }
+  // Preserve the original line endings outside the edited range.
+  std::string modelValue() const {
+    auto next = value();
+    if (!delivered || delivered->find('\n') == std::string::npos)
+      return next;
+    const auto& old = *delivered;
+    auto before = utf8(nativeText(old));
+    if (before == old)
+      return next;
+    size_t prefixLength = 0, suffixLength = 0;
+    auto common = std::min(before.size(), next.size());
+    while (prefixLength < common && before[prefixLength] == next[prefixLength])
+      ++prefixLength;
+    while (suffixLength < common - prefixLength &&
+           before[before.size() - 1 - suffixLength] == next[next.size() - 1 - suffixLength])
+      ++suffixLength;
+    std::string result;
+    size_t original = 0, normalized = 0;
+    bool crlf = old.find("\r\n") != old.npos;
+    for (size_t j = 0; j < next.size(); ++j) {
+      if (next[j] == '\r' && j + 1 < next.size() && next[j + 1] == '\n') {
+        bool keep = crlf;
+        if (j + 1 < prefixLength || j >= next.size() - suffixLength) {
+          auto pos = j + 1 < prefixLength ? j : before.size() - (next.size() - j);
+          while (normalized < pos && original < old.size()) {
+            normalized += old[original] == '\n' && (!original || old[original - 1] != '\r') ? 2 : 1;
+            ++original;
+          }
+          keep = original < old.size() && old[original] == '\r';
+        }
+        if (!keep)
+          continue;
+      }
+      result += next[j];
+    }
+    return result;
+  }
   static bool sameText(std::string_view a, std::string_view b) {
     // EDIT reports CRLF. A model may keep bare newlines for the same text.
     size_t i = 0, j = 0;
@@ -270,7 +323,7 @@ struct Editor {
     SendMessageW(handle, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
     delivered = text;
     syncing = true;
-    SetWindowTextW(handle, display(text).c_str());
+    SetWindowTextW(handle, nativeText(text).c_str());
     syncing = false;
     std::wstring after(GetWindowTextLengthW(handle) + 1, L'\0');
     after.resize(GetWindowTextW(handle, after.data(), int(after.size())));
@@ -303,7 +356,8 @@ struct Editor {
         if (!SetWindowSubclass(handle, subclass, 1, reinterpret_cast<DWORD_PTR>(this)))
           throw std::runtime_error("edit composition hook");
       }
-      int height = -int(std::lround(uiDefaults::fontSize * scale));
+      int height =
+          -std::max(1, int(std::lround((node.fontSize > 0 ? node.fontSize : float(uiDefaults::fontSize)) * scale)));
       if (fontHeight != height) {
         auto next = CreateFontW(height,
                                 0,
@@ -357,9 +411,9 @@ struct Editor {
         delivered = text;
         id = node.id;
         syncing = true;
-        SetWindowTextW(handle, display(text).c_str());
+        SetWindowTextW(handle, nativeText(text).c_str());
         syncing = false;
-        SendMessageW(handle, EM_SETSEL, static_cast<WPARAM>(-1), -1);
+        SendMessageW(handle, EM_SETSEL, GetWindowTextLengthW(handle), GetWindowTextLengthW(handle));
         if (IsWindowVisible(hwnd))
           SetFocus(handle);
       } else if (GetFocus() == hwnd && IsWindowVisible(hwnd)) {
@@ -380,6 +434,78 @@ struct Editor {
     }
   }
 };
+// A one-shot wait coalesces delayed frames and avoids the 10 ms WM_TIMER floor.
+struct FrameClock {
+  static constexpr UINT message = WM_APP + 119;
+
+  HANDLE timer = nullptr;
+  PTP_WAIT wait = nullptr;
+  HMONITOR monitor = nullptr;
+  unsigned hz = 60;
+  bool armed = false;
+  FrameClock() = default;
+  FrameClock(const FrameClock&) = delete;
+  FrameClock& operator=(const FrameClock&) = delete;
+  ~FrameClock() { stop(); }
+  void stop() {
+    if (wait) {
+      SetThreadpoolWait(wait, nullptr, nullptr);
+      WaitForThreadpoolWaitCallbacks(wait, TRUE);
+      CloseThreadpoolWait(wait);
+      wait = nullptr;
+    }
+    if (timer) {
+      CloseHandle(timer);
+      timer = nullptr;
+    }
+    armed = false;
+  }
+  static void CALLBACK ready(PTP_CALLBACK_INSTANCE, void* data, PTP_WAIT, TP_WAIT_RESULT) {
+    PostMessageW(static_cast<HWND>(data), message, 0, 0);
+  }
+  void refresh(HWND hwnd) {
+    auto current = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (monitor == current)
+      return;
+    monitor = current;
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    hz = GetMonitorInfoW(current, &info) && EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+                 mode.dmDisplayFrequency >= 24 && mode.dmDisplayFrequency <= 1000
+             ? mode.dmDisplayFrequency
+             : 60;
+  }
+  static constexpr LONGLONG period(unsigned rate) { return (10000000LL + rate / 2) / rate; }
+  void schedule(HWND hwnd, bool active) {
+    if (!active) {
+      if (timer)
+        stop();
+      return;
+    }
+    if (armed)
+      return;
+    if (!timer) {
+      refresh(hwnd);
+      timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+      if (!timer)
+        timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+      wait = CreateThreadpoolWait(ready, hwnd, nullptr);
+      if (!timer || !wait) {
+        stop();
+        throw std::runtime_error("frame clock");
+      }
+    }
+    LARGE_INTEGER due{};
+    due.QuadPart = -period(hz);
+    if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+      throw std::runtime_error("frame timer");
+    armed = true;
+    SetThreadpoolWait(wait, timer, nullptr);
+  }
+};
+static_assert(FrameClock::period(120) == 83333 && FrameClock::period(60) == 166667);
 struct Native {
   DesktopWindow desktop;
   bool hovering = false;
@@ -396,7 +522,7 @@ struct Native {
     if (!id || window.pressed)
       return;
     for (auto& n : window.scene.nodes)
-      if (n.id == id && !n.help.empty()) {
+      if (n.id == id && detail::is_control(n) && !n.help.empty()) {
         INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_WIN95_CLASSES};
         if (!InitCommonControlsEx(&controls))
           return;
@@ -466,15 +592,16 @@ struct Native {
         deliver(hwnd, std::move(paths));
     });
   }
-  void deliver(HWND hwnd, std::vector<std::string> paths) {
+  // Paths without a position, such as those from a dialog, go to the cursor.
+  void deliver(HWND hwnd, std::vector<std::string> paths, std::optional<std::pair<float, float>> dropped = {}) {
     if (closed || paths.empty() || !view.accepts_files())
       return;
     Event event{Kind::drop};
     event.files = paths;
-    if (window.cursor) {
-      event.x = window.cursor->first;
-      event.y = window.cursor->second;
-    }
+    if (!dropped)
+      dropped = window.cursor;
+    if (dropped)
+      std::tie(event.x, event.y) = *dropped;
     window.dispatch(event);
     if (!closed && !window.propagation_stopped() && !window.default_prevented())
       view.files_received(std::move(paths));
@@ -506,15 +633,21 @@ struct Native {
     else if (auto error = CommDlgExtendedError())
       std::cerr << "Open dialog failed " << error << "\n";
   }
+  static bool windows_down() { return ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & keyDownMask) != 0; }
   std::optional<Id> announced;
   bool shortcut(HWND hwnd, unsigned key, bool control, bool shift, bool alt, Tick now, bool repeat) {
     Event keystroke{Kind::key_down, 0, 0, {}, Pointer::mouse, 0, 0, key, control, shift, alt};
     keystroke.repeat = repeat;
+    keystroke.win = windows_down();
     if (editor.id && (editor.composing || (control && alt)))
       keystroke.preference = InputPreference::characters;
     activation.focus_changed();
     if (view.intercept_key(keystroke) || closed)
       return true;
+    if (keystroke.win) {
+      shortcuts.reset();
+      return false;
+    }
     if (!editor.id && !editor.composing && !repeat && !(control && alt) && key != VK_CONTROL && key != VK_SHIFT &&
         key != VK_MENU && view.key(key, control, shift, alt, now)) {
       shortcuts.reset();
@@ -532,7 +665,7 @@ struct Native {
     }
     if (command == Command::search) {
       for (auto& node : window.scene.nodes)
-        if (node.role == Role::edit) {
+        if (node.role == Role::edit && window.focus_eligible(node.id)) {
           window.focus = node.id;
           InvalidateRect(hwnd, nullptr, FALSE);
           return true;
@@ -573,7 +706,8 @@ struct Native {
     const bool edit = m.hwnd != hwnd;
     if (edit && (editor.composing || m.wParam == VK_PROCESSKEY))
       return false;
-    if (edit && (m.wParam == VK_SHIFT || m.wParam == VK_CONTROL || m.wParam == VK_MENU || m.wParam == VK_CAPITAL)) {
+    if (edit && (m.wParam == VK_SHIFT || m.wParam == VK_CONTROL || m.wParam == VK_MENU || m.wParam == VK_CAPITAL ||
+                 m.wParam == VK_LWIN || m.wParam == VK_RWIN)) {
       sendKey(hwnd, Kind::modifiers_changed, m.message, m.wParam, m.lParam);
       return false;
     }
@@ -598,7 +732,8 @@ struct Native {
   }
   Native(Device& d, App& a, View& v, std::exception_ptr& error) : target(d), app(a), view(v), failure(error) {}
   bool paused() const { return powerSuspended || disconnected || locked || suspended; }
-  UINT_PTR animationTimer = 0;
+  FrameClock frames;
+  bool animating = false;
   services::Tray tray;
   void syncNotification(HWND hwnd, std::wstring text) {
     if (!tray.sync(hwnd, text, text.empty() ? std::wstring{} : display(view.title()), Shell_NotifyIconW))
@@ -651,7 +786,8 @@ struct Native {
         if (closed)
           return;
         break;
-      } catch (const GraphicsError& error) {
+      } catch (const GraphicsError&) {
+        const auto& error = gpui::detail::caught<GraphicsError>();
         bool lost = error.code == DXGI_ERROR_DEVICE_REMOVED || error.code == DXGI_ERROR_DEVICE_RESET ||
                     error.code == DXGI_ERROR_DEVICE_HUNG || error.code == D2DERR_RECREATE_TARGET;
         bool fallback = automatic && !target.software() &&
@@ -664,7 +800,8 @@ struct Native {
         std::cerr << causes << (fallback ? "Trying WARP" : "Recreating device") << "\n";
         try {
           recover(fallback);
-        } catch (const GraphicsError& next) {
+        } catch (const GraphicsError&) {
+          const auto& next = gpui::detail::caught<GraphicsError>();
           throw GraphicsError(next.code, causes + next.what());
         }
       }
@@ -672,14 +809,8 @@ struct Native {
     syncScroll(hwnd);
     auto message = WindowsApplication::get(app).notification_for(desktop);
     syncNotification(hwnd, display(message ? *message : view.notification()));
-    if (view.animating() && !animationTimer) {
-      animationTimer = SetTimer(hwnd, 1, hostMetrics::timerPeriodMs, nullptr);
-      if (!animationTimer)
-        throw std::runtime_error("animation timer");
-    } else if (!view.animating() && animationTimer) {
-      KillTimer(hwnd, animationTimer);
-      animationTimer = 0;
-    }
+    animating = view.animating();
+    frames.schedule(hwnd, animating || scrollTimer);
     editor.sync(hwnd, window, scale);
     if (root)
       publish(hwnd);
@@ -749,7 +880,7 @@ struct Native {
     position = std::clamp(offset, 0.f, scroll->limit());
     send(hwnd, {Kind::scroll_to, 0, position});
   }
-  void publishEdit(uia::Node& node, bool multiline) {
+  void publishEdit(uia::Node& node, bool multiline, float fontSize) {
     auto snapshot = std::make_shared<uia::EditSnapshot>();
     auto& text = node.value;
     auto boundaries = graphemes(text);
@@ -783,6 +914,8 @@ struct Native {
                     : hostMetrics::textExtent,
           multiline ? hostMetrics::textExtent : 100.f,
           &layout));
+      if (fontSize > 0)
+        check(layout->SetFontSize(fontSize, {0, UINT32(text.size())}));
       if (multiline) {
         check(layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP));
         check(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR));
@@ -844,11 +977,11 @@ struct Native {
            0,
            item.role,
            display(item.accessibleName.empty() ? item.text : item.accessibleName.str()),
-           item.role == Role::edit ? display(item.text) : std::wstring{},
+           item.role == Role::edit ? Editor::nativeLines(display(item.text), item.wrap) : std::wstring{},
            {static_cast<float>(origin.x) + pixels.x, static_cast<float>(origin.y) + pixels.y, pixels.w, pixels.h},
            focused && accessibleFocus == item.id});
       if (item.role == Role::edit)
-        publishEdit(nodes.back(), item.wrap);
+        publishEdit(nodes.back(), item.wrap, item.fontSize);
       nodes.back().parent = item.parent;
       nodes.back().checked = item.checked;
       nodes.back().selected = item.selected;
@@ -1000,11 +1133,11 @@ struct Native {
   TouchScroll pan;
   KeyboardActivation activation;
   std::optional<LPARAM> lastMouse;
-  UINT_PTR scrollTimer = 0;
+  bool scrollTimer = false;
   void stop_scroll(HWND hwnd) {
-    if (scrollTimer)
-      KillTimer(hwnd, scrollTimer);
-    scrollTimer = 0;
+    scrollTimer = false;
+    if (!animating)
+      frames.schedule(hwnd, false);
     pan.reset();
   }
   void wheel(HWND hwnd, WPARAM w, LPARAM l, bool horizontal) {
@@ -1020,6 +1153,7 @@ struct Native {
                              GET_WHEEL_DELTA_WPARAM(w) % WHEEL_DELTA != 0};
     e.control = (w & MK_CONTROL) != 0;
     e.shift = (w & MK_SHIFT) != 0;
+    e.win = windows_down();
     e.alt = (GetKeyState(VK_MENU) & keyDownMask) != 0;
     UINT amount = 3;
     SystemParametersInfoW(horizontal ? SPI_GETWHEELSCROLLCHARS : SPI_GETWHEELSCROLLLINES, 0, &amount, 0);
@@ -1027,6 +1161,8 @@ struct Native {
     send(hwnd, e);
   }
   void send(HWND hwnd, Event e) {
+    if (e.kind == Kind::key_down || e.kind == Kind::key_up || e.kind == Kind::modifiers_changed)
+      e.win = windows_down();
     if (e.kind == Kind::key_down)
       if (auto events = app.find_service<ApplicationEvents>(); events && events->dispatch_keystroke(app, e)) {
         activation.focus_changed();
@@ -1095,7 +1231,7 @@ struct Native {
         case WM_SYSKEYUP:
         case WM_KEYDOWN:
         case WM_KEYUP:
-          if (w == VK_SHIFT || w == VK_CONTROL || w == VK_MENU || w == VK_CAPITAL) {
+          if (w == VK_SHIFT || w == VK_CONTROL || w == VK_MENU || w == VK_CAPITAL || w == VK_LWIN || w == VK_RWIN) {
             send(hwnd,
                  {Kind::modifiers_changed,
                   0,
@@ -1128,12 +1264,17 @@ struct Native {
           changed(w ? WindowChange::shown : WindowChange::hidden);
           break;
         case WM_MOVE:
+          if (frames.armed)
+            frames.refresh(hwnd);
           changed(WindowChange::moved);
           break;
         case WM_SIZE:
           changed(WindowChange::resized);
           break;
         case WM_DISPLAYCHANGE:
+          frames.monitor = nullptr;
+          if (frames.armed)
+            frames.refresh(hwnd);
           changed(WindowChange::display);
           break;
         case WM_SETTINGCHANGE: {
@@ -1146,7 +1287,7 @@ struct Native {
         }
         case WM_THEMECHANGED:
           if (desktop.valid())
-            desktop.dark_titlebar(windows_info().dark);
+            desktop.dark_titlebar(WindowsApplication::get(app).window_appearance());
           changed(WindowChange::appearance);
           break;
         case WM_DPICHANGED:
@@ -1271,22 +1412,27 @@ struct Native {
             send(hwnd, {*kind});
         }
         return 0;
-      case WM_TIMER:
-        if (scrollTimer && w == scrollTimer) {
-          if (auto motion = pan.advance(Tick(GetTickCount64())))
+      case FrameClock::message: {
+        if (!frames.armed || closed)
+          return 0;
+        frames.armed = false;
+        frames.schedule(hwnd, animating || scrollTimer);
+        auto now = std::chrono::duration_cast<Tick>(std::chrono::steady_clock::now().time_since_epoch());
+        if (scrollTimer) {
+          if (auto motion = pan.advance(now))
             send(hwnd, *motion);
+          if (closed)
+            return 0;
           if (!pan.moving())
             stop_scroll(hwnd);
-          return 0;
         }
-        if (animationTimer && w == animationTimer) {
-          if (!paused() && view.animating()) {
-            view.tick(Tick(GetTickCount64()));
+        if (animating && !paused() && view.animating()) {
+          view.tick(now);
+          if (!closed)
             InvalidateRect(hwnd, nullptr, FALSE);
-          }
-          return 0;
         }
-        break;
+        return 0;
+      }
       case WM_GETMINMAXINFO: {
         auto limits = reinterpret_cast<MINMAXINFO*>(l);
         auto opts = view.options();
@@ -1410,7 +1556,10 @@ struct Native {
           if (action->value) {
             editor.sync(hwnd, window, scale);
             if (editor.id == action->id)
-              SetWindowTextW(editor.handle, action->value->c_str());
+              SetWindowTextW(
+                  editor.handle,
+                  Editor::nativeLines(*action->value, (GetWindowLongW(editor.handle, GWL_STYLE) & ES_MULTILINE) != 0)
+                      .c_str());
           }
           if (IsWindowVisible(hwnd))
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1453,7 +1602,12 @@ struct Native {
           if (length && DragQueryFileW(drop, i, path.data(), length + 1) == length)
             paths.push_back(win_graphics::utf8({path.data(), length}));
         }
-        deliver(hwnd, std::move(paths));
+        // Outside the client area the point is in screen coordinates.
+        POINT point{};
+        if (!DragQueryPoint(drop, &point))
+          ScreenToClient(hwnd, &point);
+        auto at = logical_pointer({float(point.x), float(point.y)}, scale);
+        deliver(hwnd, std::move(paths), std::pair{at.x, at.y});
         return 0;
       }
       case WM_WTSSESSION_CHANGE:
@@ -1510,8 +1664,7 @@ struct Native {
         stop_scroll(hwnd);
         dismissTip();
         closed = true;
-        if (animationTimer)
-          KillTimer(hwnd, animationTimer);
+        frames.stop();
         syncNotification(hwnd, {});
         lifetime.reset();
         if (sourceNotify)
@@ -1560,7 +1713,7 @@ struct Native {
             !editor.composing) {
           std::string next;
           try {
-            next = editor.value();
+            next = editor.modelValue();
           } catch (const std::invalid_argument&) {
             // EDIT may signal EN_CHANGE between UTF-16 surrogate halves.
             return 0;
@@ -1602,7 +1755,7 @@ struct Native {
         TRACKMOUSEEVENT track{sizeof(TRACKMOUSEEVENT), TME_LEAVE | TME_HOVER, hwnd, HOVER_DEFAULT};
         auto hoveredId = window.scene.hit(x, y);
         for (auto& n : window.scene.nodes)
-          if (n.id == hoveredId && n.tooltipDelay)
+          if (n.id == hoveredId && detail::is_control(n) && n.tooltipDelay)
             track.dwHoverTime = static_cast<DWORD>(std::max<Tick::rep>(1, n.tooltipDelay->count()));
         TrackMouseEvent(&track);
         send(hwnd, {Kind::move, x, y, {}, Pointer::mouse, 0, 0, (w & MK_LBUTTON) ? 1u : 0u});
@@ -1635,14 +1788,17 @@ struct Native {
         if (event.kind == Kind::down)
           stop_scroll(hwnd);
         if (event.pointer == Pointer::touch && window.scene.vertical) {
-          if (auto motion = pan.feed(event, Tick(GetTickCount64()))) {
+          if (auto motion = pan.feed(
+                  event, std::chrono::duration_cast<Tick>(std::chrono::steady_clock::now().time_since_epoch()))) {
             if (motion->phase == GesturePhase::begin)
               send(hwnd, {Kind::cancel});
             if (closed)
               return 0;
             send(hwnd, *motion);
-            if (!closed && pan.moving())
-              scrollTimer = SetTimer(hwnd, 2, hostMetrics::timerPeriodMs, nullptr);
+            if (!closed && pan.moving()) {
+              scrollTimer = true;
+              frames.schedule(hwnd, true);
+            }
             return 0;
           }
         }
@@ -2054,6 +2210,7 @@ struct WinHost : Host {
                         device.software,
                         info.DedicatedVideoMemory};
       });
+      n->desktop.dark_titlebar(servicesForApp.window_appearance());
       n->previousTextScale = windows_info().textScale;
       auto entries = v->menu();
       if (!entries.empty())
@@ -2168,6 +2325,23 @@ struct WinHost : Host {
         n->paint(h);
         if (!n->editor.handle)
           throw std::runtime_error("missing search");
+        {
+          auto& field = n->window.scene.nodes.at(2);
+          auto original = field;
+          field.wrap = true;
+          field.fontSize = 23;
+          field.text = "a\n🚀\r\nb";
+          n->editor.sync(h, n->window, 1);
+          auto editHandle = n->editor.handle;
+          DWORD caret = 0;
+          SendMessageW(editHandle, EM_GETSEL, 0, reinterpret_cast<LPARAM>(&caret));
+          if (n->editor.fontHeight != -23 || caret != 8 || n->editor.value() != "a\r\n🚀\r\nb" ||
+              n->editor.modelValue() != field.text || SendMessageW(editHandle, EM_GETLINECOUNT, 0, 0) < 3)
+            throw std::runtime_error("native multiline content, caret or font");
+          field = std::move(original);
+          n->editor.sync(h, n->window, 1);
+        }
+
         for (float scale : {1.f, 1.25f, 1.5f, 2.f, 1.f}) {
           n->paint(h, scale);
           const auto& edit = n->window.scene.nodes.at(2);
@@ -2605,7 +2779,8 @@ void win_graphics::check_exhaustion() {
       host.run(app, {first, second}, Mode::automatic);
       if (recovery == WinHost::RecoveryTest::terminal)
         throw std::runtime_error("unexpected recovery");
-    } catch (const GraphicsError& error) {
+    } catch (const GraphicsError&) {
+      const auto& error = gpui::detail::caught<GraphicsError>();
       auto reason = std::string_view(error.what());
       if (recovery != WinHost::RecoveryTest::terminal || reason.find("WARP HRESULT") == reason.npos ||
           (reason.starts_with("hardware ") && reason.find("hardware HRESULT") == reason.npos))
@@ -2627,7 +2802,8 @@ void win_graphics::check_exhaustion() {
   std::string diagnostic;
   try {
     Device exhausted(Mode::automatic, true, false, true);
-  } catch (const GraphicsError& error) {
+  } catch (const GraphicsError&) {
+    const auto& error = gpui::detail::caught<GraphicsError>();
     diagnostic = error.what();
   }
   if (!diagnostic.starts_with("hardware HRESULT") || diagnostic.find("WARP HRESULT") == std::string::npos)

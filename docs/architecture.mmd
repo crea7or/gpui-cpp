@@ -53,10 +53,8 @@ flowchart TB
         Warm --> Lookup{"Matching label tile?"}
         Lookup -->|miss| Raster["DirectWrite layout and Direct2D rasterization"]
         Raster -. reuse .-> Scratch[("Upload surface<br/>and brush")]
-        Raster --> Atlas[("Label atlas and page generations<br/>Large labels within budget")]
+        Raster --> Atlas[("Label atlas and page generations<br/>Sized by the labels on screen")]
         Lookup -->|hit| Atlas
-        Raster -->|over budget| Temporary["Draw-local texture"]
-        Temporary --> Quad
         Atlas --> Prepared["Reuse clip and tile if page generation matches"]
         Prepared --> Walk["Visit elements in order<br/>Resolve textures and scissor rectangles"]
         Warm -->|no labels| Walk

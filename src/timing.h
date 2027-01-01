@@ -1,6 +1,7 @@
 #pragma once
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 namespace gpui::diagnostics {
@@ -16,8 +17,15 @@ struct Timings {
   unsigned textLayouts = 0, textureAllocations = 0;
   unsigned labelLookups = 0, labelHits = 0, preparedHits = 0;
   unsigned spriteHits = 0, spriteUploads = 0, drawCalls = 0;
-  size_t transientBytes = 0;
 };
+// Replaces the values that the graphics adapter reports for this process.
+struct VideoMemory {
+  uint64_t budget = 0, used = 0;
+};
+inline std::optional<VideoMemory>& video_memory() {
+  static thread_local std::optional<VideoMemory> value{};
+  return value;
+}
 struct Startup {
   Timings::Clock::time_point first{};
   bool warp = false;

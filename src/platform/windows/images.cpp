@@ -17,8 +17,10 @@
 #include <xmllite.h>
 
 #include <cmath>
+#include "../../cache_probe.h"
 #include <cstring>
 #include <sstream>
+#include <unordered_set>
 using Microsoft::WRL::ComPtr;
 namespace gpui {
 namespace decoderLimits {
@@ -136,7 +138,10 @@ struct RasterDevice {
   // Icons usually share a size, so the last small surface is kept. A drawing
   // that fails does not return its surface.
   RasterSurface take(unsigned w, unsigned h) {
-    if (kept.context && kept.width == w && kept.height == h)
+    const bool reuse = kept.context && kept.width == w && kept.height == h;
+    if (auto* p = diagnostics::cacheProbe)
+      p->surfaces.lookup(reuse);
+    if (reuse)
       return std::exchange(kept, {});
     release();
     RasterSurface result{w, h, context(), {}, {}};
@@ -154,6 +159,7 @@ struct RasterDevice {
     immediate->ClearState();
     immediate->Flush();
   }
+  size_t retained() const { return size_t(kept.width) * kept.height * 8; }
   bool idle_ready() const { return kept.context != nullptr; }
 
  private:
@@ -180,6 +186,8 @@ class RasterLease {
     {
       auto& shared = pool();
       std::lock_guard guard(shared.mutex);
+      if (auto* p = diagnostics::cacheProbe)
+        p->devices.lookup(!shared.idle.empty());
       if (!shared.idle.empty()) {
         device = std::move(shared.idle.back());
         shared.idle.pop_back();
@@ -201,6 +209,15 @@ class RasterLease {
     std::lock_guard guard(shared.mutex);
     if (shared.idle.size() < idleLimit)
       shared.idle.push_back(std::move(device));
+    if (auto* p = diagnostics::cacheProbe) {
+      p->devices.retained(shared.idle.size());
+      p->surfaces.retained(0);
+      for (auto& idle : shared.idle)
+        if (idle->idle_ready()) {
+          ++p->surfaces.entries;
+          p->surfaces.bytes += idle->retained();
+        }
+    }
   }
   RasterDevice* operator->() const { return device.get(); }
 };
@@ -465,7 +482,69 @@ static std::string svg_icon(std::string_view gzip) {
     throw std::invalid_argument("gzip icon checksum");
   return xml;
 }
-Bitmap rasterize_svg(std::string_view source, unsigned w, unsigned h) {
+// Direct2D uses the SVG 1.1 spelling. Resolve only same-document references
+// to leaf geometry. This excludes external resources and recursive use trees.
+static std::string local_uses(std::string_view source) {
+  if (source.size() > decoderLimits::svgBytes || source.find("<!") != source.npos || source.find('\0') != source.npos)
+    throw std::invalid_argument("invalid SVG reference");
+  auto xml = stream(reinterpret_cast<const unsigned char*>(source.data()), source.size());
+  ComPtr<IXmlReader> reader;
+  require(CreateXmlReader(__uuidof(IXmlReader), reinterpret_cast<void**>(reader.GetAddressOf()), nullptr));
+  require(reader->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit));
+  require(reader->SetInput(xml.Get()));
+  std::unordered_set<std::wstring> shapes, ids;
+  std::vector<std::wstring> refs;
+  XmlNodeType kind{};
+  HRESULT result{};
+  while ((result = reader->Read(&kind)) == S_OK) {
+    if (kind != XmlNodeType_Element)
+      continue;
+    const wchar_t* name = nullptr;
+    require(reader->GetLocalName(&name, nullptr));
+    std::wstring tag(name);
+    if (reader->MoveToFirstAttribute() != S_OK)
+      continue;
+    do {
+      const wchar_t* value = nullptr;
+      require(reader->GetLocalName(&name, nullptr));
+      std::wstring attr(name);
+      require(reader->GetValue(&value, nullptr));
+      if (attr == L"href") {
+        if (tag != L"use" || value[0] != L'#' || !value[1] || refs.size() >= 1024)
+          throw std::invalid_argument("unsupported SVG reference");
+        refs.emplace_back(value + 1);
+      } else if (attr == L"id") {
+        if (!ids.emplace(value).second)
+          throw std::invalid_argument("duplicate SVG id");
+        if (tag == L"path" || tag == L"rect" || tag == L"circle" || tag == L"ellipse" || tag == L"line" ||
+            tag == L"polygon" || tag == L"polyline")
+          shapes.emplace(value);
+      }
+    } while (reader->MoveToNextAttribute() == S_OK);
+    require(reader->MoveToElement());
+  }
+  require(result);
+  for (auto& ref : refs)
+    if (!shapes.contains(ref))
+      throw std::invalid_argument("unresolved SVG reference");
+  std::string out;
+  size_t start = 0;
+  for (size_t i = source.find("href"); i != source.npos; i = source.find("href", i + 4)) {
+    if (i && std::string_view(" \r\n\t").find(source[i - 1]) != source.npos) {
+      auto eq = source.find_first_not_of(" \r\n\t", i + 4);
+      if (eq != source.npos && source[eq] == '=') {
+        out.append(source.substr(start, i - start));
+        out += "xlink:";
+        start = i;
+      }
+    }
+  }
+  out.append(source.substr(start));
+  if (start && out.find("xmlns:xlink") == out.npos)
+    out.insert(out.find("<svg") + 4, " xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+  return out;
+}
+static Bitmap decode_svg(std::string_view source, unsigned w, unsigned h) {
   std::string icon;
   if (source.starts_with("\x1f\x8b")) {
     icon = svg_icon(source);
@@ -508,10 +587,15 @@ Bitmap rasterize_svg(std::string_view source, unsigned w, unsigned h) {
     }
   }
   if (source.size() > decoderLimits::svgBytes || source.find("<svg") == source.npos ||
-      source.find("<!DOCTYPE") != source.npos || source.find("href") != source.npos)
+      source.find("<!DOCTYPE") != source.npos || source.find('\0') != source.npos)
     throw std::invalid_argument("expected standalone SVG icon");
   if (source.find("<text") != source.npos)
     return ParsedSvg(source).render(w, h);
+  std::string normalized;
+  if (source.find("href") != source.npos) {
+    normalized = local_uses(source);
+    source = normalized;
+  }
   return rasterize(w, h, [&](const ComPtr<ID2D1DeviceContext>& context) {
     auto input = stream(reinterpret_cast<const unsigned char*>(source.data()), source.size());
     ComPtr<ID2D1DeviceContext5> svg;
@@ -520,6 +604,48 @@ Bitmap rasterize_svg(std::string_view source, unsigned w, unsigned h) {
     require(svg->CreateSvgDocument(input.Get(), D2D1::SizeF(float(w), float(h)), &doc));
     svg->DrawSvgDocument(doc.Get());
   });
+}
+Bitmap rasterize_svg(std::string_view source, unsigned w, unsigned h) {
+  // Keep the former worst-case payload, but share it across the active
+  // working set. Many small icons can coexist with a few larger ones.
+  constexpr size_t sourceLimit = 16384, side = 128, budget = 8 * (sourceLimit + side * side * 4);
+  if (w > side || h > side || source.size() > sourceLimit || source.find("<text") != source.npos ||
+      source.starts_with("\x1f\x8b"))
+    return decode_svg(source, w, h);
+  struct Icon {
+    std::string xml;
+    unsigned width, height;
+    std::vector<unsigned char> bgra;
+    uint64_t used;
+    size_t bytes() const { return xml.size() + bgra.size(); }
+  };
+  static thread_local std::list<Icon> icons;
+  static thread_local uint64_t access = 0;
+  static thread_local size_t bytes = 0;
+  auto found = std::find_if(icons.begin(), icons.end(), [&](const auto& icon) {
+    return icon.width == w && icon.height == h && icon.xml == source;
+  });
+  const bool hit = found != icons.end();
+  Bitmap pixels;
+  if (hit) {
+    icons.splice(icons.begin(), icons, found);
+    icons.front().used = ++access;
+    pixels = std::make_shared<Image>(w, h, icons.front().bgra);
+  } else {
+    pixels = decode_svg(source, w, h);
+    icons.push_front({std::string(source), w, h, pixels->bgra, ++access});
+    bytes += icons.front().bytes();
+  }
+  while (bytes > budget || icons.size() > uiDefaults::layoutCacheCapacity ||
+         access - icons.back().used > 2 * icons.size()) {
+    bytes -= icons.back().bytes();
+    icons.pop_back();
+  }
+  if (auto* p = diagnostics::cacheProbe) {
+    p->icons.lookup(hit);
+    p->icons.retained(icons.size(), bytes);
+  }
+  return pixels;
 }
 Bitmap rasterize_path(std::span<const PathCommand> commands, unsigned w, unsigned h, uint32_t rgb, float stroke) {
   PathStyle style;
@@ -842,9 +968,15 @@ struct ParsedSvg::Impl {
 };
 ParsedSvg::ParsedSvg(std::string_view source, FontResolver resolve) : impl(std::make_shared<Impl>()) {
   if (source.size() > decoderLimits::svgBytes || source.find("<svg") == source.npos ||
-      source.find("<!DOCTYPE") != source.npos || source.find("href") != source.npos || source.find('\0') != source.npos)
+      source.find("<!DOCTYPE") != source.npos || source.find('\0') != source.npos)
     throw std::invalid_argument("expected standalone SVG icon");
+  std::string normalized;
+  if (source.find("href") != source.npos) {
+    normalized = local_uses(source);
+    source = normalized;
+  }
   auto& state = *impl;
+  std::vector<std::wstring> fills;
   {
     auto xml = stream(reinterpret_cast<const unsigned char*>(source.data()), source.size());
     ComPtr<IXmlReader> reader;
@@ -921,17 +1053,15 @@ ParsedSvg::ParsedSvg(std::string_view source, FontResolver resolve) : impl(std::
           WideCharToMultiByte(CP_UTF8, 0, family.c_str(), int(family.size()), name.data(), length, nullptr, nullptr);
           auto weight = font.weight == L"bold" ? 700u : unsigned(std::wcstoul(font.weight.c_str(), nullptr, 10));
           try {
-            face = std::make_shared<WindowsFont>(name, weight ? weight : 400, font.style == L"italic");
+            face = std::make_shared<WindowsFont>(
+                name, weight ? weight : 400, font.style == L"italic" || font.style == L"oblique");
           } catch (const std::invalid_argument&) {
             face = std::make_shared<WindowsFont>("Segoe UI");
           }
         }
-        auto color = attr(L"fill", L"black");
-        uint32_t rgb = color == L"white" ? 0xffffff : color == L"red" ? 0xff0000 : color == L"blue" ? 255 : 0;
-        if (color.size() == 7 && color[0] == '#')
-          rgb = std::wcstoul(std::wstring_view(color).substr(1).data(), nullptr, 16);
+        fills.push_back(attr(L"fill", L"black"));
         auto x = number(L"x", 0), y = number(L"y", font.size);
-        labels.push_back({L"", face, {x, y - face->metrics(font.size).ascent, 0, 0}, font.size, rgb, true});
+        labels.push_back({L"", face, {x, y - face->metrics(font.size).ascent, 0, 0}, font.size, 0, true});
         inside = true;
       } else if (inside && (kind == XmlNodeType_Text || kind == XmlNodeType_CDATA)) {
         const wchar_t* value = nullptr;
@@ -944,6 +1074,37 @@ ParsedSvg::ParsedSvg(std::string_view source, FontResolver resolve) : impl(std::
   require(state.raster->context().As(&state.context));
   auto input = stream(reinterpret_cast<const unsigned char*>(source.data()), source.size());
   require(state.context->CreateSvgDocument(input.Get(), D2D1::SizeF(1, 1), &state.document));
+  if (fills.empty())
+    return;
+  // Direct2D reads every color syntax it accepts for shapes. Its document has
+  // no text elements, so parse each fill on a detached one.
+  ComPtr<ID2D1SvgDocument> scratch;
+  require(state.context->CreateSvgDocument(nullptr, D2D1::SizeF(1, 1), &scratch));
+  ComPtr<ID2D1SvgElement> root, shape;
+  scratch->GetRoot(&root);
+  require(root ? S_OK : E_UNEXPECTED);
+  require(root->CreateChild(L"rect", &shape));
+  std::vector<Text> visible;
+  for (size_t i = 0; i < fills.size(); ++i) {
+    auto& label = labels[i];
+    ComPtr<ID2D1SvgPaint> paint;
+    // Unknown colors and paint servers keep the default black.
+    if (SUCCEEDED(shape->SetAttributeValue(L"fill", D2D1_SVG_ATTRIBUTE_STRING_TYPE_SVG, fills[i].c_str())) &&
+        SUCCEEDED(shape->GetAttributeValue(L"fill", IID_PPV_ARGS(&paint))) && paint) {
+      if (paint->GetPaintType() == D2D1_SVG_PAINT_TYPE_NONE)
+        continue;
+      if (paint->GetPaintType() == D2D1_SVG_PAINT_TYPE_COLOR) {
+        D2D1_COLOR_F color{};
+        paint->GetColor(&color);
+        auto channel = [](float v) {
+          return uint32_t(std::lround(std::clamp(v, 0.f, 1.f) * 255));
+        };
+        label.color = channel(color.r) << 16 | channel(color.g) << 8 | channel(color.b);
+      }
+    }
+    visible.push_back(std::move(label));
+  }
+  labels = std::move(visible);
 }
 Size ParsedSvg::intrinsic_size() const {
   return impl->natural;
@@ -996,11 +1157,12 @@ Bitmap ParsedSvg::render(unsigned w, unsigned h, float opacity) const {
         throw std::invalid_argument("font name");
       std::wstring name(n, 0);
       MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, family.c_str(), -1, name.data(), n);
+      const auto info = text.face->info();
       ComPtr<IDWriteTextFormat> format;
       require(factory->CreateTextFormat(name.c_str(),
                                         static_cast<IDWriteFontCollection*>(text.face->native_collection()),
-                                        DWRITE_FONT_WEIGHT_NORMAL,
-                                        DWRITE_FONT_STYLE_NORMAL,
+                                        DWRITE_FONT_WEIGHT(info.weight),
+                                        info.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
                                         DWRITE_FONT_STRETCH_NORMAL,
                                         text.size,
                                         L"en-US",

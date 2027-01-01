@@ -141,6 +141,10 @@ static void copy_bgra(
   constexpr size_t stagingBudget = 32 * 1024 * 1024;
   ComPtr<ID3D11Texture2D> temporary;
   auto& read = size_t(width) * height <= stagingBudget / 4 ? target.readback : temporary;
+  if (auto* p = diagnostics::cacheProbe) {
+    p->staging.lookup(read != nullptr);
+    p->staging.retained(size_t(&read == &target.readback), &read == &target.readback ? size_t(width) * height * 4 : 0);
+  }
   if (!read) {
     D3D11_TEXTURE2D_DESC desc{};
     target.texture->GetDesc(&desc);
@@ -651,15 +655,37 @@ void render_check(Mode mode, const char* reference) {
     throw std::runtime_error("tall tile on recycled atlas page");
   // Simulate a dense frame that fills every page, including the short ones.
   t.trim();
-  for (size_t i = 0; i < 2 * atlasPageLimit; ++i) {
-    auto& page = t.reserve(Target::extent, Target::initialHeight);
-    page.used = t.frame;
-    page.top = page.height;
-  }
-  if (t.pages.size() != atlasPageLimit || std::any_of(t.pages.begin(), t.pages.end(), [](const auto& p) {
+  // The short ones expand before the atlas grows past its reserve.
+  const auto fill = [&t](size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      auto& page = t.reserve(Target::extent, Target::initialHeight);
+      page.used = t.frame;
+      page.top = page.height;
+    }
+  };
+  constexpr size_t shortPages = 3;
+  fill(reservePages + shortPages);
+  if (t.pages.size() != reservePages || std::any_of(t.pages.begin(), t.pages.end(), [](const auto& p) {
         return p.height != Target::extent;
       }))
     throw std::runtime_error("dense atlas capacity");
+  fill(2);
+  if (t.pages.size() != reservePages + 2)
+    throw std::runtime_error("atlas growth for a dense frame");
+  // A page whose labels are mostly hidden is reused instead.
+  t.pages[1].filled = 3;
+  t.pages[1].drawn = 1;
+  fill(1);
+  if (t.pages.size() != reservePages + 2 || t.current != 1)
+    throw std::runtime_error("mostly hidden atlas page");
+  // Overlapping labels cannot grow the atlas without bound.
+  t.pages[1].filled = 0;
+  fill(2 * t.pageLimit());
+  if (t.pages.size() != t.pageLimit())
+    throw std::runtime_error("atlas bound");
+  t.draw(medium, 1);
+  if (t.pages.size() != reservePages || !pageOf("Medium"))
+    throw std::runtime_error("atlas returns to its reserve");
   t.trim();
   validateCapture(d);
 }

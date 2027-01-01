@@ -1,3 +1,4 @@
+#include "../../src/core/caught.h"
 #include <gpui/frame_policy.h>
 #include <gpui/image_request.h>
 #include <gpui/scheduler.h>
@@ -13,7 +14,8 @@ PORT(99) {
 PORT(100) {
   try {
     ImageRequest::check_status(404, "not here\r\nprivate line");
-  } catch (const std::runtime_error& e) {
+  } catch (const std::runtime_error&) {
+    const auto& e = gpui::detail::caught<std::runtime_error>();
     REQUIRE(std::string(e.what()) == "image response status 404 not here");
     return;
   }
@@ -25,7 +27,8 @@ PORT(101) {
   ImageRequest::check_status(200, "ok");
   try {
     ImageRequest::check_status(408, "Request Timeout");
-  } catch (const std::runtime_error& e) {
+  } catch (const std::runtime_error&) {
+    const auto& e = gpui::detail::caught<std::runtime_error>();
     REQUIRE(std::string_view(e.what()) == "image response status 408 Request Timeout");
     return;
   }

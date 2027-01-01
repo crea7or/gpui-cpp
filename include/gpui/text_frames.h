@@ -39,6 +39,7 @@ class TextFrames {
   std::map<Key, Entry> previous, live;
   std::map<std::string, std::shared_ptr<std::vector<size_t>>> plans;
   TextSystem& system;
+  detail::CacheLoads loads;
 
  public:
   unsigned measurements = 0;
@@ -51,7 +52,13 @@ class TextFrames {
       return it->second;
     if (auto it = previous.find(key); it != previous.end())
       return live.emplace(key, it->second).first->second;
-    auto layout = system.shape(*text, width, true, size);
+    auto layout = loads.load(
+        [&] {
+          return system.checked_shape(*text, width, true, size);
+        },
+        [&] {
+          return live.contains(key);
+        });
     ++measurements;
     return live.emplace(key, Entry{text, std::move(layout)}).first->second;
   }
@@ -169,8 +176,14 @@ struct FontMeasurements {
   FontMetrics measure(FontId id, float size) {
     auto key = std::pair{id.index, size};
     auto it = metrics.find(key);
-    if (it == metrics.end())
-      it = metrics.emplace(key, catalog.get(id).metrics(size)).first;
+    if (it == metrics.end()) {
+      auto value = catalog.get(id).metrics(size);
+      // Zoom and animation can produce an unlimited sequence of float keys.
+      // Retire a full generation without invalidating stable font IDs.
+      if (metrics.size() >= uiDefaults::layoutCacheCapacity * std::max<size_t>(1, catalog.size()))
+        metrics.clear();
+      it = metrics.emplace(key, value).first;
+    }
     return it->second;
   }
   void fonts_changed() {

@@ -1,11 +1,25 @@
 // Regressions for application shutdown, executors, timers and the caches and
 // data structures behind layout, lists and key matching.
+#include "../../src/core/caught.h"
 #include <gpui/application.h>
 #include <gpui/elements.h>
 #include <gpui/frame.h>
+#include <gpui/graphics.h>
+#include <gpui/host_services.h>
+#include <gpui/text_frames.h>
+#include <gpui/scene_cache.h>
+#include <gpui/shaped_line.h>
+#include <gpui/styled.h>
+#include <gpui/text.h>
 #include <gpui/interaction.h>
+#include <gpui/key_dispatch.h>
 #include <gpui/layout.h>
 
+#if defined(_WIN32) && defined(__clang__)
+#if __has_feature(address_sanitizer)
+#include <sanitizer/asan_interface.h>
+#endif
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -354,6 +368,561 @@ void layouts() {
             "scroll container");
   }
 }
+void shared_control_ids() {
+  for (bool labelFirst : {true, false}) {
+    Window w;
+    Scene scene;
+    Element root{1, {0, 0, 60, 60}, "root", Role::group};
+    root.keyContext = "root";
+    Element label{2, {0, 0, 60, 60}, "decoration", Role::label};
+    label.tabStop = false;
+    Element button{2, {5, 5, 30, 30}, "save", Role::button};
+    button.parent = 1;
+    button.control = WindowControl::caption;
+    button.tabIndex = 7;
+    button.clip = Rect{5, 5, 20, 20};
+    int clicks = 0, drops = 0, hovered = 0, wrong = 0;
+    button.on_click([&](const Event&) {
+      ++clicks;
+    });
+    button.on_hover([&](bool inside) {
+      hovered += inside ? 1 : -1;
+    });
+    button.on(Kind::drop, Phase::target, [&](Id, Phase, const Event&) {
+      ++drops;
+      return false;
+    });
+    button.on_action(44, [] {
+      return true;
+    });
+    button.on_a11y_action([](AccessibleAction action, double) {
+      return action == AccessibleAction::invoke;
+    });
+    label.on_click([&](const Event&) {
+      ++wrong;
+    });
+    label.on_hover([&](bool) {
+      ++wrong;
+    });
+    scene.add(root);
+    scene.add(labelFirst ? label : button);
+    scene.add(labelFirst ? button : label);
+    w.commit(std::move(scene));
+    auto handle = w.handle(2);
+    w.set_key_context(2, "button");
+    w.set_tooltip(2, "save file");
+    w.set_cursor_style(Cursor::hand, 2);
+    const auto& control = w.scene.nodes[labelFirst ? 2 : 1];
+    require(
+        control.help == "save file" && control.cursor == Cursor::hand && w.cursor_style_at({10, 10}) == Cursor::hand,
+        "control owns tooltip and cursor");
+    require(w.scene.hit_control(10, 10) == WindowControl::caption && w.scene.hit(28, 28) == 1,
+            "control owns caption within its clip");
+    require(handle.tab_index(w) == 7 && handle.tab_stop(w) && w.scene.ancestor(1, 2), "control owns focus path");
+    require(inspect(w.scene, 10, 10).path == std::vector<Id>{1, 2}, "inspector follows interactive ancestors");
+    w.dispatch({Kind::move, 10, 10});
+    require(hovered == 1 && !wrong, "hover enters only the control");
+    w.dispatch({Kind::down, 10, 10});
+    w.dispatch({Kind::up, 10, 10});
+    require(clicks == 1 && handle.is_focused(w) && !wrong, "click reaches control");
+    require(w.context_stack() == std::vector<std::string>{"root", "button"} && w.dispatch_action(44),
+            "action and keyboard context follow interactive ancestors");
+    w.enable_accessibility(true);
+    require(w.on_a11y_action(2, AccessibleAction::invoke, 0), "accessibility targets control");
+    w.dispatch({Kind::drop, 10, 10});
+    w.dispatch({Kind::leave});
+    require(drops == 1 && !hovered && !wrong, "drop and hover exit skip label");
+    button.ariaDisabled = true;
+    Scene disabled;
+    disabled.add(root);
+    disabled.add(label);
+    disabled.add(button);
+    w.commit(std::move(disabled));
+    w.dispatch({Kind::down, 10, 10});
+    w.dispatch({Kind::up, 10, 10});
+    require(!w.focus && clicks == 1 && !wrong && !w.on_a11y_action(2, AccessibleAction::invoke, 0),
+            "label cannot enable a disabled control");
+  }
+  Scene tree;
+  Element hidden{1, {}, "", Role::label};
+  hidden.visible = false;
+  tree.add(hidden);
+  tree.add({1, {}, "parent", Role::group});
+  Element child{2, {}, "child", Role::button};
+  child.parent = 1;
+  tree.add(child);
+  tree.prepare();
+  require(tree.nodes.size() == 2 && tree.ancestor(1, 2), "hidden decoration does not hide a control's children");
+}
+
+void checked_text_and_caches() {
+  struct Engine final : TextSystem {
+    NoopTextSystem base;
+    bool fail = true;
+    std::function<void()> nested;
+    std::unique_ptr<TextLayout> shape(const std::string& text, float width, bool wrap, float size, bool rtl) override {
+      if (fail)
+        return {};
+      if (auto callback = std::exchange(nested, {}))
+        callback();
+      return base.shape(text, width, wrap, size, rtl);
+    }
+  } engine;
+  LayoutCache cached(engine, 2), bypass(engine, 0);
+  TextFrames frames(engine);
+  StyledText styled;
+  styled.text = "hello";
+  auto rejects = [](auto fn) {
+    try {
+      fn();
+    } catch (const std::logic_error&) {
+      return true;
+    }
+    return false;
+  };
+  require(rejects([&] {
+            engine.layout_width("x");
+          }) &&
+              rejects([&] {
+                styled.layout(engine, 80);
+              }) &&
+              rejects([&] {
+                truncate_text(engine, "hello", 80, TruncateFrom::end);
+              }) &&
+              rejects([&] {
+                clamp_text(engine, "hello", 80, 1);
+              }),
+          "reject missing layouts before measurement");
+  require(rejects([&] {
+            cached.shape("hello", 80);
+          }) &&
+              rejects([&] {
+                bypass.shape("hello", 80);
+              }) &&
+              rejects([&] {
+                frames.get("hello", 80);
+              }) &&
+              !frames.measurements && !cached.size(),
+          "null layouts never enter the caches");
+  engine.fail = false;
+  LayoutCache::Value inner;
+  engine.nested = [&] {
+    inner = cached.shape("hello", 80);
+  };
+  require(rejects([&] {
+            cached.shape("hello", 80);
+          }) &&
+              inner && cached.size() == 1 && cached.shape("hello", 80) == inner,
+          "nested layout publication survives");
+  engine.nested = [&] {
+    frames.get("hello", 80);
+  };
+  require(rejects([&] {
+            frames.get("hello", 80);
+          }) &&
+              frames.get("hello", 80).layout && frames.measurements == 1,
+          "one valid text frame after a failed outer load");
+  RasterCache<int, int> raster(2);
+  raster.get(1, [] {
+    return 11;
+  });
+  require(rejects([&] {
+            raster.get(2, [&] {
+              raster.get(2, [] {
+                return 22;
+              });
+              return 33;
+            });
+          }) &&
+              raster.size() == 2 &&
+              raster.get(1,
+                         [] {
+                           return 0;
+                         }) == 11 &&
+              raster.get(2,
+                         [] {
+                           return 0;
+                         }) == 22,
+          "nested raster load cannot evict an unrelated key");
+}
+
+void failed_control_edits() {
+  App app;
+  Entity<int> value(app, 1);
+  app.set_global(1);
+  int entitySeen = 0, globalSeen = 0;
+  auto observer = value.observe(app, [&] {
+    value.read(app, [&](int n) {
+      entitySeen += n;
+    });
+  });
+  auto watcher = app.observe_global<int>([&] {
+    globalSeen += app.global<int>();
+  });
+  auto edit = [](int& n) {
+    n += 2;
+    if (n == 3)
+      throw std::runtime_error("edit");
+    return n;
+  };
+  int caught = 0;
+  try {
+    value.update(app, edit);
+  } catch (const std::runtime_error&) {
+    ++caught;
+  }
+  try {
+    app.update_global<int>(edit);
+  } catch (const std::runtime_error&) {
+    ++caught;
+  }
+  require(caught == 2 && !entitySeen && !globalSeen, "failed edits propagate before notification");
+  app.pump();
+  require(entitySeen == 3 && globalSeen == 3 && app.idle(), "partial control edits reach observers once");
+  value.update(app, edit);
+  require(app.update_global<int>(edit) == 5, "edit after failure");
+  app.pump();
+  require(entitySeen == 8 && globalSeen == 8 && app.idle(), "successful edits still reach observers");
+}
+
+void ime_active_end() {
+  struct LayoutProbe final : TextLayout {
+    std::vector<size_t> indices{0, 1, 3, 4};
+    Rect bounds() const override { return {0, 0, 40, 10}; }
+    float baseline() const override { return 8; }
+    const std::vector<size_t>& stops() const override { return indices; }
+    Rect caret(size_t offset) const override { return {float(offset) * 10, 0, 1, 10}; }
+    size_t hit(float, float) const override { return 0; }
+    std::vector<Rect> selection(size_t, size_t) const override { return {}; }
+  };
+  struct System final : TextSystem {
+    std::unique_ptr<TextLayout> shape(const std::string&, float, bool, float, bool) override {
+      return std::make_unique<LayoutProbe>();
+    }
+  } system;
+  App app;
+  Entity<TextClient> model(app, TextClient(system, 100, "a\xc3\xa9z"));
+  EntityInputHandler<TextClient> handler(model, [](TextClient& c) -> TextClient& {
+    return c;
+  });
+  model.update(app, [](TextClient& c) {
+    c.select({3, 3});
+    c.move_caret(false, true);
+    require(c.caret().x == 10, "backwards caret uses active end");
+  });
+  auto bounds = handler.ime_candidate_bounds(app);
+  require(bounds && bounds->x == 10 && handler.selected_text_range(app) == TextRange{1, 2},
+          "IME follows the active caret and preserves sorted UTF-16 selection");
+  model.update(app, [](TextClient& c) {
+    c.select({1, 3});
+  });
+  bounds = handler.ime_candidate_bounds(app);
+  require(bounds && bounds->x == 30, "forward IME placement after explicit selection");
+}
+
+void text_edits() {
+  struct Engine final : TextSystem {
+    NoopTextSystem base;
+    float lastWidth = 0;
+    std::unique_ptr<TextLayout> shape(const std::string& text, float width, bool wrap, float size, bool rtl) override {
+      lastWidth = width;
+      if (width == 99)
+        return {};
+      return base.shape(text, width, wrap, size, rtl);
+    }
+  } engine;
+  TextClient client(engine, 100, "a\xc3\xa9z");
+  client.select({1, 1});
+  client.move_caret(true, true);
+  require(client.selection() == TextRange{1, 3}, "extend across a multibyte character");
+  client.move_caret(false, true);
+  require(client.selection() == TextRange{1, 1}, "reverse to selection anchor");
+  client.move_caret(false, true);
+  require(client.selected_text() == "a" && client.selection_reversed(), "extend past the anchor");
+  const auto* before = &client.shaped();
+  bool rejected = false;
+  try {
+    client.resize(99);
+  } catch (const std::logic_error&) {
+    rejected = true;
+  }
+  require(rejected && &client.shaped() == before && client.selected_text() == "a", "failed resize preserves layout");
+  client.commit("X");
+  require(engine.lastWidth == 100 && client.text() == "X\xc3\xa9z", "failed resize preserves width");
+  require(client.undo(), "restore backwards selection");
+  client.mark("Y");
+  client.cancel();
+  client.move_caret(true, true);
+  require(client.selection() == TextRange{1, 1}, "undo and cancelled composition preserve active end");
+  client.resize(120);
+  client.select_with_anchor(3, 1);
+  require(client.selection() == TextRange{1, 3} && client.selection_head() == 1 && client.selection_anchor() == 3,
+          "control-supplied selection retains both endpoints");
+  bool invalid = false;
+  try {
+    client.select_with_anchor(2, 3);
+  } catch (const std::out_of_range&) {
+    invalid = true;
+  }
+  require(invalid && client.selection_head() == 1 && client.selection_anchor() == 3,
+          "invalid UTF-8 endpoint does not change direction");
+  client.select({1, 3});
+  client.move_caret(false, true);
+  require(client.selection() == TextRange{1, 1} && engine.lastWidth == 120, "explicit selection resets direction");
+}
+
+void global_removal() {
+  App app;
+  app.set_global(3);
+  app.set_global(true);
+  int numbers = 0, flags = 0, unwanted = 0;
+  auto number = app.observe_global<int>([&] {
+    require(!app.has_global<int>() && !app.has_global<bool>(), "clear completes before delivery");
+    ++numbers;
+  });
+  auto flag = app.observe_global<bool>([&] {
+    ++flags;
+  });
+  auto absent = app.observe_global<float>([&] {
+    ++unwanted;
+  });
+  auto cancelled = app.observe_global<int>([&] {
+    ++unwanted;
+  });
+  app.clear_globals();
+  app.clear_globals();
+  cancelled.reset();
+  require(!numbers && !flags, "defer clear notifications");
+  app.pump();
+  require(numbers == 1 && flags == 1 && !unwanted, "notify only live observers of removed globals once");
+}
+
+void nested_image_load() {
+  ImageCache cache(8);
+  auto make = [] {
+    return std::make_shared<Image>(1, 1, std::vector<unsigned char>{0, 0, 0, 255});
+  };
+  Bitmap inner;
+  bool rejected = false;
+  try {
+    cache.use_asset("icon", [&] {
+      inner = cache.use_asset("icon", make);
+      return make();
+    });
+  } catch (const std::logic_error&) {
+    rejected = true;
+  }
+  require(rejected && inner && cache.get_asset("icon") == inner && cache.len() == 1 && cache.texture_bytes() == 4,
+          "recursive load preserves the first published image and byte count");
+  cache.clear();
+  cache.use_asset("outer", [&] {
+    cache.use_asset("inner", make);
+    return make();
+  });
+  require(cache.len() == 2 && cache.texture_bytes() == 8, "nested distinct keys");
+  cache.use_asset("third", make);
+  require(!cache.contains("inner") && cache.contains("outer") && cache.contains("third"), "nested load eviction order");
+}
+
+void exception_unwinding() {
+#if defined(_WIN32) && defined(__clang__)
+#if __has_feature(address_sanitizer)
+  char local[32]{};
+  require(!__asan_address_is_poisoned(local) && __asan_address_is_poisoned(local + sizeof(local)),
+          "ASan stack redzone");
+#endif
+#endif
+  bool caught = false;
+  try {
+    try {
+      throw std::logic_error("original");
+    } catch (const std::logic_error&) {
+      require(std::string_view(gpui::detail::caught<std::logic_error>().what()) == "original", "typed exception");
+      throw;
+    }
+  } catch (const std::logic_error&) {
+    caught = std::string_view(gpui::detail::caught<std::logic_error>().what()) == "original";
+  }
+  require(caught, "exception survived rethrow");
+}
+void control_review() {
+  KeyDispatch keys;
+  keys.context = "edit";
+  keys.bindings.bind("edit", {{'J'}, {'K'}}, 7);
+  keys.bindings.bind("edit", {{'Q', false, false, false, true}}, 8);
+  std::string text;
+  std::vector<Id> invoked;
+  keys.insert = [&](std::string value) {
+    text += value;
+  };
+  keys.invoke = [&](Id action) {
+    invoked.push_back(action);
+  };
+  Event e{Kind::key_down};
+  e.code = 'J';
+  e.text = "j";
+  require(keys.send(e, 0ms) && keys.send(e, 1ms) && text == "j", "overlapping prefix replays once");
+  e.code = 'K';
+  e.text = "k";
+  require(keys.send(e, 2ms) && text == "j" && invoked == std::vector<Id>{7}, "second chord still matches");
+  e.code = 'Q';
+  e.text.clear();
+  require(!keys.send(e, 3ms), "plain Q does not match Win+Q");
+  e.win = true;
+  require(keys.send(e, 4ms) && invoked == std::vector<Id>{7, 8}, "platform key dispatch");
+  require(matches_context("(a > b) && c", "a > b c") && !matches_context("(a > b) && c", "b c") &&
+              !matches_context("(a > b) && c", "") && matches_context("a || (b > c)", "b > c"),
+          "nested shortcut context");
+  VirtualList list;
+  auto height = [](Id) {
+    return 10.f;
+  };
+  list.replace({1, 2, 3, 4, 5}, height);
+  list.scroll = 21.5f;
+  list.replace({1, 2, 4, 5}, height);
+  require(list.scroll == 21.5f && list.anchor()->first == 4, "successor at same fractional position");
+  list.scroll = 32.f;
+  list.replace({2, 1, 4}, height);
+  require(list.scroll == 22.f && list.anchor()->first == 4, "deleted final row");
+  Layout parent;
+  parent.display = Display::column;
+  parent.fixedHeight = 400.f;
+  auto& column = parent.children.emplace_back();
+  column.display = Display::column;
+  column.style.grow = 1;
+  auto& leaf = column.children.emplace_back();
+  leaf.style.height = 20;
+  leaf.style.grow = 1;
+  parent.compute(200);
+  require(column.bounds.h == 400 && leaf.bounds.h == 400 && !column.fixedHeight, "nested column growth");
+  parent.fixedHeight = 80.f;
+  parent.compute(200);
+  require(leaf.bounds.h == 80, "nested column shrinks again");
+  Layout grid;
+  grid.display = Display::grid;
+  grid.tracks = {{80, 0}, {30, 1}, {15, 0}};
+  grid.gap = 5;
+  require(grid.intrinsic(AvailableSpace::Kind::minContent) == 135, "empty fixed tracks and gaps");
+  auto& cell = grid.children.emplace_back();
+  cell.gridColumn = 1;
+  cell.style.width = 60;
+  require(grid.intrinsic(AvailableSpace::Kind::maxContent) == 165, "mixed intrinsic tracks");
+  ElementTree tree{Element{1, {}, "", Role::label}};
+  auto* branch = &tree;
+  for (Id i = 2; i <= 701; ++i) {
+    branch->children.push_back(ElementTree{Element{i, {}, "", Role::label}});
+    branch = &branch->children.back();
+  }
+  Scene painted;
+  tree.paint(painted, 702);
+  require(painted.nodes.size() == 701 && painted.nodes.back().parent == 702, "deep label paint preserves parent");
+  // A query forces the general path. Compare the batched solver against
+  // that path with wrapping, mixed heights, percentages and flex limits.
+  for (bool wrap : {false, true}) {
+    Layout row;
+    row.display = Display::row;
+    row.padding = 3;
+    row.wrap = wrap;
+    for (int i = 0; i < 70; ++i) {
+      auto& item = row.children.emplace_back();
+      item.style = {i % 2 ? .2f : 19.f, float(10 + i % 5), float(i % 3), 1, 8, i % 2 != 0, 45};
+      item.padding = float(i % 3);
+      if (i % 4 == 0)
+        item.fixedHeight = 14.f;
+    }
+    auto reference = row;
+    reference.query = [](float) {
+      return Arrangement{Display::row, {}};
+    };
+    for (float width : {56.f, 286.f, 2600.f}) {
+      row.compute(width);
+      reference.compute(width);
+      require(row.bounds == reference.bounds && row.ascent == reference.ascent, "batch row dimensions");
+      for (size_t i = 0; i < row.children.size(); ++i)
+        require(row.children[i].bounds == reference.children[i].bounds &&
+                    row.children[i].ascent == reference.children[i].ascent,
+                "batch child geometry");
+    }
+  }
+  Layout deep;
+  auto* node = &deep;
+  deep.element.emplace(Element{91, {}, "parent", Role::button});
+  deep.foreground = 0x55aaff;
+  std::vector<int> callbacks;
+  constexpr int levels = 700;
+  for (int i = 0; i < levels; ++i) {
+    node->display = i % 3 == 1 ? Display::grid : Display::column;
+    node->padding = .125f;
+    if (i == 20 || i == 600) {
+      node->childrenPrepainted = [&, i](std::span<const Rect> bounds) {
+        require(bounds.size() == 1 && bounds.front().x == (i + 1) * .125f, "deep child world coordinate");
+        callbacks.push_back(i);
+      };
+    }
+    if (i == 400)
+      node->prepaintOrder = [](size_t) {
+        return std::vector<size_t>{0};
+      };
+    node = &node->children.emplace_back();
+  }
+  node->element.emplace(Element{92, {}, "leaf", Role::label});
+  node->style.width = 25;
+  node->style.height = 11;
+  require(deep.intrinsic(AvailableSpace::Kind::minContent) == 200 &&
+              deep.intrinsic(AvailableSpace::Kind::maxContent) == 200,
+          "deep grid and column intrinsic reduction");
+  bool failed = false;
+  node->measure = [](float) -> Metrics {
+    throw std::logic_error("measurement");
+  };
+  try {
+    deep.compute(200);
+  } catch (const std::logic_error&) {
+    failed = true;
+  }
+  require(failed, "deep measurement exception");
+  node->measure = [](float width) {
+    return Metrics{width - 14, 8};
+  };
+  auto drawn = deep.compose(200, 200);
+  require(drawn.nodes.size() == 2 && drawn.nodes.back().parent == 91 && drawn.nodes.back().foreground == 0x55aaffu &&
+              drawn.nodes.back().bounds == Rect{87.5f, 87.5f, 25, 11} && deep.bounds.h == 186 &&
+              callbacks == std::vector<int>{600, 20},
+          "deep layout, inheritance and postorder");
+  callbacks.clear();
+  auto moved = std::move(deep).compose_bounds(200, 200);
+  require(moved.nodes.size() == 2 && moved.nodes.back().text == "leaf" && callbacks == std::vector<int>{600, 20},
+          "deep moved scene");
+  Layout layers;
+  auto* target = &layers;
+  for (int i = 0; i < 180; ++i) {
+    target->display = i % 2 ? Display::row : Display::block;
+    target = &target->children.emplace_back();
+    target->absolute = Rect{1, 2, 80, 50};
+  }
+  target->element.emplace(Element{93, {}, "absolute", Role::label});
+  auto absolute = layers.compose(500, 600);
+  require(absolute.nodes.at(0).bounds == Rect{180, 360, 80, 50}, "deep positioned descendants");
+  auto image = Image(3840, 2160, std::vector<unsigned char>(3840 * 2160 * 4));
+  require(image.bgra.size() == 33177600, "4K BGRA ingestion");
+}
+void fractional_anchor() {
+  VirtualList list;
+  auto height = [](Id) {
+    return 10.f;
+  };
+  list.replace({1, 2, 3, 4}, height);
+  require(list.restore(2, 9.75f, 10), "restore fractional position");
+  list.remeasure(1, 10, 10);
+  require(list.scroll == 19.75f, "unchanged height preserves fractional position");
+  list.replace({2, 1, 3, 4}, height);
+  require(list.scroll == 9.75f, "fractional anchor follows reordered key");
+  list.remeasure(0, .5f, 10);
+  require(list.scroll == std::nextafter(.5f, 0.f) && list.anchor()->first == 2, "clamp within subpixel row");
+  list.remeasure(0, 0, 10);
+  require(list.scroll == 0 && list.anchor()->first == 1, "skip collapsed anchor");
+}
+
 void lists() {
   {
     ListViewport view;
@@ -716,7 +1285,8 @@ void frames() {
       view.scene.add(std::move(n));
     try {
       frame.draw(view, surface);
-    } catch (const std::logic_error& e) {
+    } catch (const std::logic_error&) {
+      const auto& e = gpui::detail::caught<std::logic_error>();
       return e.what();
     }
     return {};
@@ -827,6 +1397,291 @@ void notifications() {
   model.reset();
   require(drain().empty() && app.idle(), "released entity");
 }
+void flex_helpers() {
+  using Edit = std::function<void(Styled&)>;
+  auto box = [](const Edit& edit, float content = 0) {
+    Layout node;
+    node.measure = [content](float) {
+      return Metrics{content, content};
+    };
+    Styled style(node, {400, 300});
+    edit(style);
+    return node;
+  };
+  auto arrange = [](bool column, std::vector<Layout> children, std::optional<float> height = 300.f) {
+    Layout root;
+    root.display = column ? Display::column : Display::row;
+    root.fixedHeight = height;
+    root.children = std::move(children);
+    root.compute(400);
+    std::vector<Rect> bounds;
+    for (auto& child : root.children)
+      bounds.push_back(child.bounds);
+    return bounds;
+  };
+  using Boxes = std::vector<Rect>;
+  auto fill = [](Styled& s) {
+    s.flex_1();
+  };
+  auto second = [](Styled& s) {
+    s.w(px(50)).h(px(20));
+  };
+  // The basis is a height in a column and leaves the width alone.
+  require(arrange(true,
+                  {box([](Styled& s) {
+                     s.h(px(40));
+                   }),
+                   box(fill)}) == Boxes{{0, 0, 400, 40}, {0, 40, 400, 260}},
+          "flex_1 fills a column");
+  require(arrange(true, {box([](Styled& s) {
+                    s.w(px(100)).flex_1();
+                  })}) == Boxes{{0, 0, 100, 300}},
+          "flex_1 keeps the column width");
+  require(arrange(true, {box([](Styled& s) {
+                    s.flex_basis(px(50));
+                  })}) == Boxes{{0, 0, 400, 50}},
+          "column basis");
+  require(arrange(true, {box([](Styled& s) {
+                    s.flex_basis(relative(.5f));
+                  })}) == Boxes{{0, 0, 400, 150}},
+          "relative column basis");
+  require(arrange(true, {box(fill, 10), box(fill, 50)}) == Boxes{{0, 0, 400, 150}, {0, 150, 400, 150}},
+          "equal column shares");
+  require(arrange(true, {box(fill, 10), box(fill, 250)}) == Boxes{{0, 0, 400, 50}, {0, 50, 400, 250}},
+          "content is the automatic minimum");
+  require(arrange(true, {box(fill, 10), box(fill, 50)}, {}) == Boxes{{0, 0, 400, 10}, {0, 10, 400, 50}},
+          "automatic column height");
+  auto clipped = [](Styled& s) {
+    s.flex_1().overflow_hidden();
+  };
+  require(arrange(true, {box(second), box(clipped, 900)}) == Boxes{{0, 0, 50, 20}, {0, 20, 400, 280}},
+          "clipped content does not stretch the column");
+  require(arrange(true, {box([](Styled& s) {
+                    s.h(px(40)).flex_1();
+                  })}) == Boxes{{0, 0, 400, 300}},
+          "the basis replaces a column height");
+  // A row still sizes from the basis, or from the width without one.
+  for (auto [name, edit] :
+       {std::pair<std::string, Edit>{"flex_none", &Styled::flex_none}, {"flex_initial", &Styled::flex_initial}}) {
+    auto sized = [&](Styled& s) {
+      s.w(px(100)).h(px(20));
+      edit(s);
+    };
+    auto reversed = [&](Styled& s) {
+      edit(s);
+      s.w(px(100)).h(px(20));
+    };
+    const Boxes expected{{0, 0, 100, 20}, {100, 0, 50, 20}};
+    require(arrange(false, {box(sized), box(second)}) == expected, name + " after the width");
+    require(arrange(false, {box(reversed), box(second)}) == expected, name + " before the width");
+  }
+  auto automatic = arrange(false,
+                           {box([](Styled& s) {
+                              s.w(px(100)).h(px(20)).flex_auto();
+                            }),
+                            box(second)});
+  require(automatic == Boxes{{0, 0, 350, 20}, {350, 0, 50, 20}}, "flex_auto grows from the width");
+  auto halves = [](Styled& s) {
+    s.w(px(90)).h(px(20)).flex_1();
+  };
+  require(arrange(false, {box(halves), box(halves)}) == Boxes{{0, 0, 200, 20}, {200, 0, 200, 20}},
+          "flex_1 ignores the width in a row");
+  bool rejected = false;
+  try {
+    auto bad = box(second);
+    bad.flexBasis = Size{-1, 0};
+    arrange(false, {bad});
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  require(rejected, "negative basis");
+}
+void row_sharing() {
+  using Widths = std::vector<float>;
+  auto item = [](float width, float grow, float minimum = 0, float maximum = std::numeric_limits<float>::infinity()) {
+    Style style;
+    style.width = width;
+    style.grow = grow;
+    style.minWidth = minimum;
+    style.maxWidth = maximum;
+    return style;
+  };
+  auto share = [](float width, const std::vector<Style>& items) {
+    Widths widths;
+    float x = 0;
+    for (auto& box : layout(width, Flow::row, items)) {
+      require(box.x == x, "adjacent items");
+      x += box.w;
+      widths.push_back(box.w);
+    }
+    return widths;
+  };
+  require(share(300, {item(0, 1), item(0, 1, 50)}) == Widths{150, 150}, "a satisfied minimum changes nothing");
+  require(share(300, {item(0, 1), item(0, 1, 250)}) == Widths{50, 250}, "a large minimum takes its share first");
+  require(share(300, {item(0, 1, 20), item(0, 1, 120), item(0, 1, 90)}) == Widths{90, 120, 90}, "repeated sharing");
+  require(share(300, {item(0, 1), item(0, 2, 50)}) == Widths{100, 200}, "weighted shares");
+  require(share(300, {item(0, 1, 0, 40), item(0, 1, 50)}) == Widths{40, 260}, "a maximum passes its share on");
+  require(share(300, {item(0, 1, 200), item(0, 1, 0, 60), item(0, 1)}) == Widths{200, 50, 50},
+          "minimum and maximum together");
+  require(share(300, {item(90, 0), item(0, 1), item(0, 1, 50)}) == Widths{90, 105, 105}, "a fixed neighbour");
+  require(share(100, {item(0, 1, 80), item(0, 1, 60)}) == Widths{80, 60}, "minimums that overflow");
+  require(share(300, {item(200, 0), item(200, 0, 180)}) == Widths{120, 180}, "shrinking stops at a minimum");
+  require(share(300, {item(100, 0), item(300, 0)}) == Widths{75, 225}, "shrinking follows the width");
+  // The same through elements, with a gap, margins and content minimums.
+  Layout root;
+  root.display = Display::row;
+  root.gap = 10;
+  for (float content : {0.f, 50.f, 80.f}) {
+    Layout child;
+    Styled(child, {320, 100}).flex_1();
+    child.minContent = [content] {
+      return content;
+    };
+    root.children.push_back(std::move(child));
+  }
+  root.compute(320);
+  for (size_t i = 0; i < 3; ++i)
+    require(root.children[i].bounds.w == 100 && root.children[i].bounds.x == 110 * float(i), "equal flex_1 children");
+  root.children[2].margin.left = 30;
+  root.compute(320);
+  require(root.children[0].bounds.w == 90 && root.children[1].bounds.w == 90 && root.children[2].bounds.w == 90,
+          "margins are not part of a share");
+}
+void absolute_percent() {
+  Layout child;
+  child.positioned = child.explicitWidth = true;
+  child.style.width = .5f;
+  child.style.percent = true;
+  child.offsets.right = 10.f;
+  Layout root;
+  root.display = Display::block;
+  root.children.push_back(child);
+  root.compute(200);
+  require(root.children[0].bounds.w == 100 && root.children[0].bounds.x == 90, "percentage of the parent");
+}
+void highlight_size() {
+  Highlight bold{{0, 3}, true, {}, {}, {}, {}};
+  auto runs = combine_highlights("one two", std::span(&bold, 1));
+  require(runs.size() == 1 && runs[0].bold && runs[0].size == 0, "a highlight inherits the text size");
+  ShapingRequest{"one two", 100, true, 40, false, runs}.validate();
+  bold.size = 9.f;
+  require(combine_highlights("one two", std::span(&bold, 1))[0].size == 9, "an explicit size");
+  StyledText text;
+  text.text = "one two";
+  const StyledText::FontOverride family{{4, 7}, "Consolas"};
+  text.with_font_family_overrides(std::span(&family, 1));
+  require(text.runs.size() == 2 && !text.runs[0].size && !text.runs[1].size && text.runs[1].family == "Consolas",
+          "a font override inherits the text size");
+}
+void plain_bitmaps() {
+  auto decode = [](std::string_view text) {
+    return decode_image(std::span(reinterpret_cast<const unsigned char*>(text.data()), text.size()));
+  };
+  auto spaced = decode("P1\n3 2\n1 0 1\n0 1 0\n");
+  require(spaced->bgra[0] == 0 && spaced->bgra[4] == 255, "separated samples");
+  require(decode("P1\n3 2\n101010")->bgra == spaced->bgra, "packed samples");
+  require(decode("P1\n3 2\n10#note 1\n1\n0 10")->bgra == spaced->bgra, "comments between samples");
+  for (auto text : {"P1\n2 1\n12", "P1\n2 1\n1", "P1\n2 1\n1-"}) {
+    bool rejected = false;
+    try {
+      decode(text);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    require(rejected, "damaged bitmap");
+  }
+}
+void failed_update() {
+  ApplicationHandle handle;
+  std::vector<int> seen;
+  std::shared_ptr<Entity<int>> model;
+  std::shared_ptr<Job> first, second;
+  int current = 1;
+  bool fail = false;
+  handle.update([&](App& app) {
+    model = std::make_shared<Entity<int>>(app, 1);
+    first = model->observe(app, [&] {
+      seen.push_back(current);
+      if (std::exchange(fail, false))
+        throw std::runtime_error("observer");
+    });
+    second = model->observe(app, [&] {
+      seen.push_back(-current);
+    });
+  });
+  auto attempt = [&](int value, bool abort) {
+    try {
+      handle.update([&](App& app) {
+        model->write(app, current = value);
+        if (abort)
+          throw std::runtime_error("update");
+      });
+    } catch (const std::runtime_error&) {
+      return true;
+    }
+    return false;
+  };
+  auto pump = [&] {
+    handle.update([](App& app) {
+      app.pump();
+    });
+  };
+  require(!attempt(2, false) && seen == std::vector{2, -2}, "ordinary update");
+  require(attempt(3, true) && seen.size() == 2, "a failed update runs no observers itself");
+  pump();
+  require(seen == std::vector{2, -2, 3, -3}, "a failed update still notifies");
+  fail = true;
+  require(attempt(4, false) && seen.size() == 5, "a failed observer");
+  pump();
+  require(seen == std::vector{2, -2, 3, -3, 4, -4}, "a failed observer does not silence the others");
+  pump();
+  require(seen.size() == 6, "delivered once");
+}
+void nested_reads() {
+  App app;
+  Entity<int> outer(app, 1), inner(app, 2), leaf(app, 3), other(app, 4);
+  SceneCache cache;
+  int paints = 0;
+  auto draw = [&](bool withInner = true) {
+    auto frame = [&](Id mount, const Entity<int>& model, auto body) {
+      SceneCache::Context context;
+      context.model = model.id().as_u64();
+      return cache.draw_view(mount, context, app, [&](Scene& scene, auto&) {
+        ++paints;
+        model.read(app, [](int) {});
+        body(scene);
+      });
+    };
+    frame(1, outer, [&](Scene&) {
+      if (withInner)
+        frame(2, inner, [&](Scene&) {
+          leaf.read(app, [](int) {});
+        });
+    });
+    frame(3, other, [](Scene&) {});
+    cache.commit();
+  };
+  auto expected = [&](const std::string& name) {
+    require(app.is_read_without_view(leaf.id()), name + ": nested read");
+    for (auto id : {outer.id(), inner.id(), other.id()})
+      require(!app.is_read_without_view(id), name + ": rendered");
+  };
+  draw();
+  require(paints == 3, "first frame");
+  expected("first frame");
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    draw();
+    require(paints == 3, "reused frame");
+    expected("reused frame");
+  }
+  other.write(app, 5);
+  draw();
+  require(paints == 4, "sibling update");
+  expected("sibling update");
+  outer.write(app, 6);
+  draw(false);
+  require(!app.is_read_without_view(leaf.id()), "a removed view forgets its reads");
+}
 void refresh() {
   // Instantiates a member that Clang once rejected.
   auto member = &AsyncApp::refresh;
@@ -840,12 +1695,29 @@ int main() try {
                            {"tasks", tasks},
                            {"layouts", layouts},
                            {"lists", lists},
+                           {"exception unwinding", exception_unwinding},
+                           {"control review", control_review},
+                           {"fractional anchor", fractional_anchor},
+                           {"text edits", text_edits},
+                           {"IME active end", ime_active_end},
+                           {"control identity", shared_control_ids},
+                           {"checked text and caches", checked_text_and_caches},
+                           {"failed control edits", failed_control_edits},
+                           {"nested image load", nested_image_load},
+                           {"global removal", global_removal},
                            {"keys", keys},
                            {"holders", holders},
                            {"scenes", scenes},
                            {"frames", frames},
                            {"notifications", notifications},
-                           {"refresh", refresh}}) {
+                           {"refresh", refresh},
+                           {"flex helpers", flex_helpers},
+                           {"row sharing", row_sharing},
+                           {"absolute percent", absolute_percent},
+                           {"highlight size", highlight_size},
+                           {"plain bitmaps", plain_bitmaps},
+                           {"failed update", failed_update},
+                           {"nested reads", nested_reads}}) {
     auto begin = Clock::now();
     run();
     std::cout << name << " passed in "

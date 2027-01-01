@@ -21,7 +21,8 @@ struct Arrangement {
   Display display;
   std::vector<Track> tracks = {};
 };
-// A row child uses Style::width as its flex basis. Bounds are parent-relative.
+// A row child uses Style::width as its flex basis unless Layout::flexBasis is
+// set. Bounds are parent-relative.
 enum class Align { start, center, end, stretch, spaceBetween, spaceAround, spaceEvenly };
 enum class GridMinimum { zero, minContent, maxContent };
 struct GridTemplate {
@@ -104,6 +105,9 @@ struct Layout {
     float x(float room) const { return left ? std::max(0.f, room) / (right ? 2.f : 1.f) : 0.f; }
     float y(float room) const { return top ? std::max(0.f, room) / (bottom ? 2.f : 1.f) : 0.f; }
   } autoMargins{};
+  // Initial main size: the width in a row, the height in a column. Grid and
+  // block parents ignore it.
+  std::optional<Size> flexBasis = {};
   Edges insets() const { return paddingEdges.value_or(Edges{padding, padding, padding, padding}); }
   float intrinsic(AvailableSpace::Kind) const;
   void compute(float width);
@@ -116,7 +120,11 @@ struct Layout {
   Scene compose(float width, float height) &&;
 
  private:
-  void arrange(float width, const Edges& pad);
+  struct Step;
+  Edges prepare(float width) const;
+  float measure_leaf(float inner, float top);
+  float resolved_height(float width, float natural) const;
+  Step arrange(float width, Edges pad);
 };
 // IDs belong to one registry and never alias an erased node.
 struct LayoutId {

@@ -40,36 +40,48 @@ void detail::layout_into(float width, Flow flow, std::span<const Style> items, s
       if (count > local.size())
         overflow.resize(count);
       auto frozen = count <= local.size() ? std::span(local).first(count) : std::span(overflow);
-      std::fill(frozen.begin(), frozen.end(), uint8_t{});
+      // Resolve flexible lengths as CSS does. Space is shared from the base
+      // widths, so a minimum only counts for items that fall below it.
+      auto base = [&](size_t k) {
+        return items[k].percent ? items[k].width * width : items[k].width;
+      };
+      const bool growing = used < width;
+      auto factor = [&](size_t k) {
+        return growing ? items[k].grow : items[k].shrink * base(k);
+      };
+      for (size_t k = i; k < j; k++)
+        frozen[k - i] = factor(k) <= 0 || (growing ? base(k) > out[k].w : base(k) < out[k].w);
       for (;;) {
         float free = width, total = 0;
-        for (size_t k = i; k < j; k++)
-          free -= out[k].w;
-        auto factor = [&](size_t k) {
-          return free > 0 ? items[k].grow : items[k].shrink * out[k].w;
-        };
-        for (size_t k = i; k < j; k++)
+        for (size_t k = i; k < j; k++) {
+          free -= frozen[k - i] ? out[k].w : base(k);
           if (!frozen[k - i])
             total += factor(k);
+        }
         if (total <= 0)
           break;
-        bool retry = false;
+        free = growing ? std::max(0.f, free) : std::min(0.f, free);
+        auto proposed = [&](size_t k) {
+          return base(k) + free * factor(k) / total;
+        };
+        float violation = 0;
         for (size_t k = i; k < j; k++)
           if (!frozen[k - i]) {
-            float proposed = out[k].w + free * factor(k) / total;
-            float clamped = std::max(items[k].minWidth, std::min(items[k].maxWidth, proposed));
-            if (proposed == clamped)
-              continue;
-            out[k].w = clamped;
-            frozen[k - i] = true;
-            retry = true;
+            const float target = proposed(k);
+            out[k].w = std::max(items[k].minWidth, std::min(items[k].maxWidth, target));
+            violation += out[k].w - target;
           }
-        if (retry)
-          continue;
-        for (size_t k = i; k < j; k++)
-          if (!frozen[k - i])
-            out[k].w += free * factor(k) / total;
-        break;
+        // Fix the items on the dominant side and share the rest again.
+        bool retry = false;
+        if (violation != 0)
+          for (size_t k = i; k < j; k++)
+            if (!frozen[k - i]) {
+              const float target = proposed(k);
+              if (violation > 0 ? out[k].w > target : out[k].w < target)
+                frozen[k - i] = retry = true;
+            }
+        if (!retry)
+          break;
       }
     }
     float x = 0;
@@ -84,9 +96,7 @@ bool Scene::ancestor(Id parent, Id child) const {
   if (!parent || parent == child)
     return false;
   for (size_t i = 0; i < nodes.size() && child; i++) {
-    auto it = std::find_if(nodes.begin(), nodes.end(), [&](auto& e) {
-      return e.id == child;
-    });
+    auto it = detail::find_control(nodes, child);
     if (it == nodes.end() || !it->visible)
       return false;
     child = it->parent;
@@ -98,7 +108,7 @@ bool Scene::ancestor(Id parent, Id child) const {
 Id Scene::accessible_focus(Id focus) const {
   if (focus)
     for (auto& e : nodes)
-      if (e.id == focus && e.activeDescendant && ancestor(focus, e.activeDescendant))
+      if (e.id == focus && detail::is_control(e) && e.activeDescendant && ancestor(focus, e.activeDescendant))
         return e.activeDescendant;
   return focus;
 }
@@ -146,13 +156,13 @@ void Scene::prepare() {
   }
   std::unordered_set<Id> hidden;
   for (auto& n : nodes)
-    if (!n.visible && n.id)
+    if (!n.visible && detail::is_control(n))
       hidden.insert(n.id);
   if (!hidden.empty()) {
     for (;;) {
       const auto previous = hidden.size();
       for (auto& n : nodes)
-        if (n.id && hidden.contains(n.parent))
+        if (detail::is_control(n) && hidden.contains(n.parent))
           hidden.insert(n.id);
       if (previous == hidden.size())
         break;
@@ -170,23 +180,19 @@ void Scene::prepare() {
 }
 const Element* Scene::hit_element(float x, float y) const& {
   for (auto i = nodes.rbegin(); i != nodes.rend(); ++i)
-    if (i->visible && i->hitTest && (i->role != Role::label || (!i->id && i->hoverColor)) && i->bounds.contains(x, y) &&
-        (!i->clip || i->clip->contains(x, y)))
+    if ((i->role != Role::label || (!i->id && i->hoverColor)) && detail::hit_bounds(*i, x, y))
       return &*i;
   return nullptr;
 }
 Id Scene::hit(float x, float y) const {
   // A decorative label can paint its own hover without taking input.
   for (auto i = nodes.rbegin(); i != nodes.rend(); ++i)
-    if (i->visible && i->hitTest && i->role != Role::label && i->bounds.contains(x, y) &&
-        (!i->clip || i->clip->contains(x, y)))
+    if (i->role != Role::label && detail::hit_bounds(*i, x, y))
       return i->id;
   return 0;
 }
 FocusHandle Window::handle(Id id) {
-  if (!id || std::none_of(scene.nodes.begin(), scene.nodes.end(), [&](auto& n) {
-        return n.id == id && n.role != Role::label;
-      }))
+  if (detail::find_control(scene.nodes, id) == scene.nodes.end())
     throw std::out_of_range("focus target");
   auto& token = focusTokens[id];
   if (!token)
@@ -233,7 +239,7 @@ std::string Window::debug_a11y_tree_json() const {
 }
 bool Window::focus_eligible(Id id) const {
   return id && !focusDisabled && std::ranges::any_of(scene.nodes, [id](const Element& n) {
-           return n.id == id && n.role != Role::label && n.focusable && !n.ariaDisabled && n.visible;
+           return n.id == id && detail::can_focus(n);
          });
 }
 bool Window::request_focus(const FocusHandle& h) {
@@ -253,12 +259,12 @@ void Window::refine_indexed(Scene& s, const detail::IdIndex* keys) const {
   if (dragTarget) {
     Id dragGroup = 0;
     for (auto& n : s.nodes)
-      if (n.id == dragTarget)
+      if (n.id == dragTarget && detail::is_control(n))
         dragGroup = n.group;
     for (auto& n : s.nodes) {
       if (dragGroup && n.group == dragGroup && n.groupDragColor)
         n.color = *n.groupDragColor;
-      if (n.id == dragTarget && n.dragColor)
+      if (n.id == dragTarget && n.dragColor && detail::is_control(n))
         n.color = *n.dragColor;
     }
   }
@@ -266,7 +272,7 @@ void Window::refine_indexed(Scene& s, const detail::IdIndex* keys) const {
   auto hot = pointed && !pointed->id ? s.hit(cursor->first, cursor->second) : pointed ? pointed->id : 0;
   Id hotGroup = 0, downGroup = 0;
   for (auto& n : s.nodes)
-    if (n.id) {
+    if (detail::is_control(n)) {
       if (n.id == hot)
         hotGroup = n.group;
       if (n.id == pressed)
@@ -283,9 +289,7 @@ void Window::refine_indexed(Scene& s, const detail::IdIndex* keys) const {
           item = at ? s.nodes[*at].parent : 0;
           continue;
         }
-        auto it = std::find_if(s.nodes.begin(), s.nodes.end(), [&](auto& other) {
-          return other.id == item;
-        });
+        auto it = detail::find_control(s.nodes, item);
         item = it == s.nodes.end() ? 0 : it->parent;
       }
       std::sort(hovered.begin(), hovered.end());
@@ -392,9 +396,7 @@ std::vector<Element::ActionRoute> Window::action_path(Id target) const {
   std::vector<const Element*> path;
   std::vector<Element::ActionRoute> result;
   for (auto id = target ? target : focus; id;) {
-    auto it = std::find_if(scene.nodes.begin(), scene.nodes.end(), [&](const auto& node) {
-      return node.id == id;
-    });
+    auto it = detail::find_control(scene.nodes, id);
     if (it == scene.nodes.end() || !it->visible || it->ariaDisabled)
       return {};
     if (path.size() >= scene.nodes.size())
@@ -507,9 +509,7 @@ Id Window::route(const Event& e, const Listener& listener) {
   else {
     auto snapshot = listeners;
     recipient = route_event(e, [&](Id id, Phase phase, const Event& event) {
-      auto node = std::find_if(scene.nodes.begin(), scene.nodes.end(), [&](auto& n) {
-        return n.id == id;
-      });
+      auto node = detail::find_control(scene.nodes, id);
       if (node != scene.nodes.end()) {
         bool block = (node->blockMouseExceptScroll || node->occludes) && phase != Phase::capture &&
                      (event.kind == Kind::down || event.kind == Kind::up || event.kind == Kind::move ||
@@ -544,9 +544,7 @@ Id Window::route(const Event& e, const Listener& listener) {
   if (version != sceneVersion)
     return 0;
   if (sceneEvents && recipient && (e.kind == Kind::up || e.kind == Kind::activate)) {
-    auto node = std::find_if(scene.nodes.begin(), scene.nodes.end(), [&](auto& n) {
-      return n.id == recipient;
-    });
+    auto node = detail::find_control(scene.nodes, recipient);
     if (node != scene.nodes.end() && !node->ariaDisabled)
       if (auto click = node->clickHandler)
         click(e);
@@ -554,6 +552,8 @@ Id Window::route(const Event& e, const Listener& listener) {
   if (previousHover != hover) {
     Callback<void(bool)> exited, entered;
     for (auto& node : scene.nodes) {
+      if (!detail::is_control(node))
+        continue;
       if (node.id == previousHover)
         exited = node.hoverCallback;
       if (node.id == hover)
@@ -612,9 +612,7 @@ Id Window::route_event(const Event& e, const Listener& listener) {
   if (listener && recipient) {
     std::vector<Id> path;
     for (auto id = recipient; id;) {
-      auto it = std::find_if(scene.nodes.begin(), scene.nodes.end(), [&](auto& n) {
-        return n.id == id;
-      });
+      auto it = detail::find_control(scene.nodes, id);
       if (it == scene.nodes.end() || path.size() >= scene.nodes.size())
         throw std::logic_error("invalid event path");
       path.push_back(id);
@@ -650,7 +648,7 @@ Id Window::route_event(const Event& e, const Listener& listener) {
       focusVisible = true;
       std::vector<const Element*> order;
       for (auto& n : scene.nodes)
-        if (!focusDisabled && n.role != Role::label && n.tabStop && n.visible && n.focusable && !n.ariaDisabled)
+        if (!focusDisabled && n.tabStop && detail::can_focus(n))
           order.push_back(&n);
       std::stable_sort(order.begin(), order.end(), [](auto a, auto b) {
         if (a->tabGroup.empty() && b->tabGroup.empty())
@@ -676,9 +674,7 @@ Id Window::route_event(const Event& e, const Listener& listener) {
       device = e.pointer;
       focusVisible = false;
       pressed = target;
-      if (!focusDisabled && (!target || std::any_of(scene.nodes.begin(), scene.nodes.end(), [&](auto& n) {
-            return n.id == target && n.focusable && !n.ariaDisabled;
-          })))
+      if ((!target && !focusDisabled) || focus_eligible(target))
         focus = target;
       break;
     case Kind::up:
@@ -751,6 +747,11 @@ void Rows::append(float h) {
 size_t Rows::first(float y) const {
   return offsets.through(std::max(y, 0.f)) - 1;
 }
+// Row intervals are half-open, including at fractional logical coordinates.
+static float clamp_to_row(const RowOffsets& edges, size_t index, float offset) {
+  const auto start = edges[index];
+  return std::clamp(offset, start, std::nextafter(edges[index + 1], start));
+}
 void VirtualList::replace(std::vector<Id> ids, const std::function<float(Id)>& height) {
   Rows next;
   next.offsets.reserve(ids.size() + 1);
@@ -761,17 +762,39 @@ void VirtualList::replace(std::vector<Id> ids, const std::function<float(Id)>& h
   Id previous = 0;
   auto old = rows.first(scroll);
   float anchored = 0;
+  bool retained = false;
   for (auto id : ids) {
     if (!id || (sorted ? previous == id : !unique.insert(id).second))
       throw std::invalid_argument("row identity");
     previous = id;
     float h = height(id);
-    if (old < keys.size() && id == keys[old])
-      anchored = next.offsets.back() + std::min(scroll - rows.offsets[old], std::max(0.f, h - 1));
     if (h == 0)
       next.offsets.append(0);
     else
       next.append(h);
+    if (old < keys.size() && id == keys[old]) {
+      retained = true;
+      const auto index = next.offsets.size() - 2;
+      anchored = clamp_to_row(next.offsets, index, next.offsets[index] + (scroll - rows.offsets[old]));
+    }
+  }
+  if (!retained && old < keys.size() && !ids.empty()) {
+    auto survives = [&](Id id) {
+      return sorted ? std::binary_search(ids.begin(), ids.end(), id) : unique.contains(id);
+    };
+    size_t candidate = old;
+    while (candidate < keys.size() && !survives(keys[candidate]))
+      ++candidate;
+    if (candidate == keys.size()) {
+      // An adjacent predecessor preserves a tail deletion. If the entire
+      // neighborhood disappeared, this is a reset to a different slice.
+      candidate = old ? old - 1 : old;
+    }
+    auto it = std::find(ids.begin(), ids.end(), keys[candidate]);
+    if (it != ids.end()) {
+      auto i = size_t(it - ids.begin());
+      anchored = clamp_to_row(next.offsets, i, next.offsets[i] + (scroll - rows.offsets[old]));
+    }
   }
   rows = std::move(next);
   keys = std::move(ids);
@@ -789,7 +812,7 @@ void VirtualList::remeasure(size_t index, float height, float viewport, bool fol
   else if (index < anchor)
     scroll += delta;
   else if (index == anchor)
-    scroll = std::min(scroll, rows.offsets[index] + std::max(0.f, height - 1));
+    scroll = clamp_to_row(rows.offsets, index, scroll);
   constrain(viewport);
 }
 std::pair<size_t, size_t> VirtualList::overscan(float viewport, size_t extra) const {
@@ -812,7 +835,7 @@ bool VirtualList::restore(Id key, float within, float viewport) {
   if (it == keys.end() || !std::isfinite(within))
     return false;
   auto i = size_t(it - keys.begin());
-  scroll = std::clamp(rows.offsets[i] + within, rows.offsets[i], std::nextafter(rows.offsets[i + 1], rows.offsets[i]));
+  scroll = clamp_to_row(rows.offsets, i, rows.offsets[i] + within);
   constrain(viewport);
   return true;
 }

@@ -77,7 +77,8 @@ inline void apply_runs(IDWriteFactory& factory,
       }
       continue;
     }
-    check(layout->SetFontSize(run.size, part));
+    if (run.size > 0)
+      check(layout->SetFontSize(run.size, part));
     if (run.bold)
       check(layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, part));
     if (run.weight > hostMetrics::maxFontWeight)

@@ -328,9 +328,24 @@ class ImageCache {
   struct Item {
     std::string key;
     Bitmap bitmap;
+    uint64_t used = 0;
+    bool reused = false;
   };
   std::list<Item> items;
   size_t limit, bytes = 0;
+  size_t cost = 0;
+  uint64_t access = 0;
+  bool adaptive = false;
+  // Account for both large spare allocations and many tiny images.
+  size_t charge(const Item& item) const {
+    return adaptive ? item.key.size() + item.bitmap->bgra.capacity() : item.bitmap->bgra.size();
+  }
+  void drop_oldest() {
+    cost -= charge(items.back());
+    bytes -= items.back().bitmap->bgra.size();
+    items.pop_back();
+  }
+  detail::CacheLoads loads;
 
  public:
   Bitmap get_asset(std::string_view key) const {
@@ -341,8 +356,14 @@ class ImageCache {
   }
   Bitmap use_asset(std::string key, const std::function<Bitmap()>& load) { return get_or_insert(std::move(key), load); }
   bool drop_image(std::string_view key) { return remove(key); }
-  static std::shared_ptr<ImageCache> retain_all() { return std::make_shared<ImageCache>(); }
-  explicit ImageCache(size_t byteLimit = std::numeric_limits<size_t>::max()) : limit(byteLimit) {}
+  static std::shared_ptr<ImageCache> retain_all() {
+    return std::make_shared<ImageCache>(std::numeric_limits<size_t>::max());
+  }
+  // Default instances shed inactive entries as the working set contracts.
+  // An explicit byte budget retains the caller's exact pixel LRU policy.
+  static constexpr size_t maxEntries = 4096;
+  ImageCache() : limit(Image::maxBytes), adaptive(true) {}
+  explicit ImageCache(size_t byteLimit) : limit(byteLimit) {}
   bool contains(std::string_view) const;
   Bitmap get_or_insert(std::string key, const std::function<Bitmap()>&);
   size_t remove_where(const std::function<bool(std::string_view)>&);
@@ -354,7 +375,7 @@ class ImageCache {
   size_t texture_bytes() const { return bytes; }
   void clear() {
     items.clear();
-    bytes = 0;
+    bytes = cost = 0;
   }
   bool is_empty() const { return items.empty(); }
   size_t len() const { return items.size(); }
@@ -375,6 +396,7 @@ class AtlasInvalidationFlag {
   bool take() const { return flag->exchange(false); }
 };
 class SpriteAtlas {
+  detail::CacheLoads loads;
   std::shared_ptr<int> owner = std::make_shared<int>(0);
   unsigned side, x = 0, y = 0, line = 0;
   uint64_t generation = 1, serial = 0;
@@ -382,7 +404,18 @@ class SpriteAtlas {
   std::vector<unsigned char> pixels;
   std::map<std::string, AtlasTile, std::less<>> tiles;
   std::vector<AtlasTile> holes;
-  std::map<uint64_t, Bitmap> standalone;
+  // Tiles outside the page, ordered by their last request.
+  struct Overflow {
+    uint64_t id;
+    std::string key;
+    Bitmap image;
+  };
+  std::list<Overflow> overflow;
+  std::map<uint64_t, std::list<Overflow>::iterator> standalone;
+  size_t overflowBytes = 0;
+  std::optional<size_t> overflowLimit;
+  bool remove_overflow(uint64_t id);
+  void trim_overflow();
 
  public:
   static constexpr unsigned defaultExtent = 1024;
@@ -397,12 +430,17 @@ class SpriteAtlas {
   AtlasTile get_or_insert_with(std::string key, TextureKind kind, const std::function<Bitmap()>& make) {
     return insert(std::move(key), kind, make);
   }
-  size_t texture_bytes() const {
-    auto size = pixels.size();
-    for (auto& entry : standalone)
-      size += entry.second->bgra.size();
-    return size;
+  size_t texture_bytes() const { return pixels.size() + overflowBytes; }
+  // Tiles that do not fit on the page own their pixels. They stay until they
+  // are removed unless a byte limit is set. A limit drops the tiles that
+  // insert() returned least recently, so check valid() before reusing a tile.
+  // The latest one always stays, even if it exceeds the limit on its own.
+  void set_overflow_limit(std::optional<size_t> bytes) {
+    overflowLimit = bytes;
+    trim_overflow();
   }
+  std::optional<size_t> overflow_limit() const { return overflowLimit; }
+  size_t overflow_bytes() const { return overflowBytes; }
   bool remove(std::string_view key);
   bool contains(std::string_view key) const { return tiles.contains(key); }
   bool has_image_atlas_entry(std::string_view key) const {
@@ -426,7 +464,7 @@ class SpriteAtlas {
     if (!valid(tile))
       throw std::out_of_range("expired atlas entry");
     auto found = standalone.find(tile.id);
-    return found == standalone.end() ? pixels.size() : found->second->bgra.size();
+    return found == standalone.end() ? pixels.size() : found->second->image->bgra.size();
   }
   AtlasTile insert(std::string key, TextureKind, const std::function<Bitmap()>&);
   Bitmap snapshot() const;

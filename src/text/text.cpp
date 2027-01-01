@@ -36,7 +36,7 @@ void ShapingRequest::validate() const {
   size_t previous = 0;
   for (const auto& run : runs) {
     if (run.first < previous || run.first >= run.last || run.last > text.size() || !boundary(run.first) ||
-        !boundary(run.last) || !(run.size > 0 && std::isfinite(run.size)) || run.weight > 999)
+        !boundary(run.last) || !(run.size >= 0 && std::isfinite(run.size)) || run.weight > 999)
       throw std::invalid_argument("invalid styled range");
     if (auto box = run.object; box && (!(box->width >= 0 && box->height >= box->baseline && box->baseline >= 0) ||
                                        !std::isfinite(box->width + box->height)))
@@ -48,9 +48,7 @@ TextClient::TextClient(TextSystem& engine, float w, std::string text) : system(e
   reset(std::move(text));
 }
 static auto prepare_state(TextSystem& system, float width, auto& next) {
-  auto shape = system.shape(next.text, width, true);
-  if (!shape)
-    throw std::logic_error("missing layout");
+  auto shape = system.checked_shape(next.text, width, true);
   // Insertion can join clusters on either side of the former caret.
   for (auto p : {&next.selected.first, &next.selected.last})
     *p = shape->ceiling_stop(*p, next.text.size());
@@ -77,6 +75,7 @@ void TextClient::select(TextRange range) {
       layout->ceiling_stop(range.last, text().size()) != range.last)
     throw std::out_of_range("invalid selection");
   current.selected = range;
+  current.reversed = false;
   end_edit_group();
 }
 void TextClient::editable(std::optional<TextRange> range) {
@@ -125,6 +124,36 @@ Rect caret_at(const TextLayout& layout, size_t offset, WrapAffinity affinity, fl
   }
   return result;
 }
+// A grouped edit joins the latest step. Cover both ranges, including any
+// untouched text between them.
+TextClient::Extension TextClient::extend_step(TextRange range, size_t inserted) const {
+  const auto& step = undoStack.back();
+  const auto end = step.first + step.length;
+  const auto first = std::min(step.first, range.first), last = std::max(end, range.last);
+  Extension result{first, last - first - (range.last - range.first) + inserted, {}};
+  if (first < step.first || last > end) {
+    auto& joined = result.text.emplace();
+    joined.reserve(step.first - first + step.text.size() + last - end);
+    joined.append(current.text, first, step.first - first).append(step.text).append(current.text, end, last - end);
+  }
+  return result;
+}
+// A composition only ever replaces its marked range, so the text on either
+// side still matches the original.
+TextClient::Edit TextClient::composition_step() const {
+  const auto tail = current.text.size() - marked->last;
+  return {marked->first,
+          marked->last - marked->first,
+          original->text.substr(marked->first, original->text.size() - tail - marked->first),
+          original->selected,
+          original->reversed};
+}
+// The caller has reserved space for the step.
+void TextClient::record(Edit step) noexcept {
+  if (undoStack.size() == textLimits::undoDepth)
+    undoStack.erase(undoStack.begin());
+  undoStack.push_back(std::move(step));
+}
 void TextClient::replace(std::string text,
                          bool composing,
                          std::optional<TextRange> selection,
@@ -148,48 +177,62 @@ void TextClient::replace(std::string text,
   bool merge = grouping && grouped && !composing && !original && !target;
   bool incremental = !composing && !original && !selection && range.first == range.last && !text.empty() &&
                      text.find_first_of("\r\n") == text.npos && current.text.size() >= 4096;
-  if (!composing && !merge)
+  // All fallible work precedes publication.
+  Extension extension;
+  Edit step;
+  if (merge)
+    extension = extend_step(range, text.size());
+  else if (!composing) {
     undoStack.reserve(undoStack.size() + 1);
-  // All fallible work precedes publication. The incremental operation is
-  // restricted to the unique active layout and a pre-reserved string.
-  if (merge && incremental) {
+    step = original ? composition_step()
+                    : Edit{range.first,
+                           0,
+                           current.text.substr(range.first, range.last - range.first),
+                           current.selected,
+                           current.reversed};
+    step.length = text.size();
+  }
+  auto publish_step = [&]() noexcept {
+    if (merge) {
+      auto& latest = undoStack.back();
+      latest.first = extension.first;
+      latest.length = extension.length;
+      if (extension.text)
+        latest.text = std::move(*extension.text);
+    } else
+      record(std::move(step));
+    grouped = grouping;
+    redoStack.clear();
+    original.reset();
+    marked.reset();
+  };
+  // The incremental operation is restricted to the unique active layout and a
+  // pre-reserved string.
+  if (incremental) {
     current.text.reserve(length);
     if (auto edit = system.prepare_insert(*layout, range.first, text)) {
       if (edit->caret < end || edit->caret > length)
         throw std::logic_error("invalid insertion caret");
       current.text.insert(range.first, text);
       current.selected = {edit->caret, edit->caret};
+      current.reversed = false;
       edit->publish();
+      publish_step();
       return;
     }
   }
   State next{{}, selection.value_or(TextRange{end, end})};
-  next.text.reserve(incremental && length <= next.text.max_size() - 64 ? length + 64 : length);
+  next.text.reserve(length);
   next.text.append(current.text, 0, range.first).append(text).append(current.text, range.last);
-  if (auto edit = incremental && !merge ? system.prepare_insert(*layout, range.first, text) : nullptr) {
-    if (edit->caret < end || edit->caret > length)
-      throw std::logic_error("invalid insertion caret");
-    next.selected = {edit->caret, edit->caret};
-    edit->publish();
-  } else
-    layout = prepare_state(system, width, next);
+  layout = prepare_state(system, width, next);
   if (composing) {
     if (!original)
       original = std::move(current);
     marked = range;
     marked->last = end;
     end_edit_group();
-  } else {
-    if (!merge) {
-      if (undoStack.size() == textLimits::undoDepth)
-        undoStack.erase(undoStack.begin());
-      undoStack.push_back(original ? std::move(*original) : std::move(current));
-    }
-    grouped = grouping;
-    redoStack.clear();
-    original.reset();
-    marked.reset();
-  }
+  } else
+    publish_step();
   current = std::move(next);
 }
 void TextClient::cancel() {
@@ -198,19 +241,31 @@ void TextClient::cancel() {
   original.reset();
   marked.reset();
 }
-bool TextClient::redo() {
-  if (!acceptsText || original || redoStack.empty())
+// Applies the latest step of one stack and records its inverse on the other.
+bool TextClient::replay(std::vector<Edit>& from, std::vector<Edit>& to) {
+  if (from.empty())
     return false;
-  undoStack.push_back(current);
+  const auto& step = from.back();
+  const auto end = step.first + step.length;
+  State next{{}, step.selected, step.reversed};
+  next.text.reserve(current.text.size() - step.length + step.text.size());
+  next.text.append(current.text, 0, step.first).append(step.text).append(current.text, end);
+  to.push_back(
+      {step.first, step.text.size(), current.text.substr(step.first, step.length), current.selected, current.reversed});
   try {
-    apply(redoStack.back());
+    apply(std::move(next));
   } catch (...) {
-    undoStack.pop_back();
+    to.pop_back();
     throw;
   }
-  redoStack.pop_back();
+  from.pop_back();
   end_edit_group();
   return true;
+}
+bool TextClient::redo() {
+  if (!acceptsText || original)
+    return false;
+  return replay(redoStack, undoStack);
 }
 bool TextClient::undo() {
   if (!acceptsText)
@@ -219,18 +274,7 @@ bool TextClient::undo() {
     cancel();
     return true;
   }
-  if (undoStack.empty())
-    return false;
-  redoStack.push_back(current);
-  try {
-    apply(undoStack.back());
-  } catch (...) {
-    redoStack.pop_back();
-    throw;
-  }
-  undoStack.pop_back();
-  end_edit_group();
-  return true;
+  return replay(undoStack, redoStack);
 }
 void TextClient::backspace() {
   if (marked) {
@@ -283,11 +327,10 @@ void TextClient::replace_utf16(TextRange units, std::string input, bool composin
 void TextClient::unmark() {
   if (!marked)
     return;
-  undoStack.push_back(*original);
+  undoStack.reserve(undoStack.size() + 1);
+  record(composition_step());
   redoStack.clear();
   end_edit_group();
-  if (undoStack.size() > textLimits::undoDepth)
-    undoStack.erase(undoStack.begin());
   original.reset();
   marked.reset();
 }
@@ -321,7 +364,7 @@ std::vector<TextRun> combine_highlights(std::string_view text, std::span<const H
   for (size_t i = 1; i < edges.size(); i++) {
     if (edges[i] == edges[i - 1])
       continue;
-    TextRun run{edges[i - 1], edges[i]};
+    TextRun run{edges[i - 1], edges[i], 0};
     bool active = false;
     for (auto& h : layers)
       if (h.range.first <= run.first && h.range.last >= run.last) {
@@ -343,11 +386,11 @@ std::vector<TextRun> combine_highlights(std::string_view text, std::span<const H
   return out;
 }
 std::string truncate_text(TextSystem& system, const std::string& value, float width, TruncateFrom from, float size) {
-  auto shape = system.shape(value, width, false, size);
+  auto shape = system.checked_shape(value, width, false, size);
   if (shape->bounds().w <= width)
     return value;
   std::string ellipsis = "…";
-  if (system.shape(ellipsis, width, false, size)->bounds().w > width)
+  if (system.checked_shape(ellipsis, width, false, size)->bounds().w > width)
     return {};
   auto& stops = shape->stops();
   size_t lo = 0, hi = stops.size();
@@ -359,7 +402,7 @@ std::string truncate_text(TextSystem& system, const std::string& value, float wi
   };
   while (lo + 1 < hi) {
     auto mid = lo + (hi - lo) / 2;
-    if (system.shape(candidate(mid), width, false, size)->bounds().w <= width)
+    if (system.checked_shape(candidate(mid), width, false, size)->bounds().w <= width)
       lo = mid;
     else
       hi = mid;
@@ -369,7 +412,7 @@ std::string truncate_text(TextSystem& system, const std::string& value, float wi
 std::string clamp_text(TextSystem& system, const std::string& text, float width, size_t rows, float size) {
   if (!rows)
     return {};
-  auto layout = system.shape(text, width, true, size);
+  auto layout = system.checked_shape(text, width, true, size);
   auto lines = layout->lines();
   if (lines.size() <= rows)
     return text;
@@ -381,11 +424,11 @@ std::string clamp_text(TextSystem& system, const std::string& text, float width,
     if (end < line.first)
       break;
     auto result = text.substr(0, end) + "…";
-    auto shaped = system.shape(result, width, true, size);
+    auto shaped = system.checked_shape(result, width, true, size);
     // DirectWrite includes trailing whitespace on earlier rows in bounds().
     // Only the last visible row needs space for the ellipsis.
     if (shaped->lines().size() <= rows &&
-        system.shape(result.substr(line.first), width, false, size)->bounds().w <= width)
+        system.checked_shape(result.substr(line.first), width, false, size)->bounds().w <= width)
       return result;
   }
   return text.substr(0, line.first);
@@ -398,7 +441,7 @@ std::vector<WrappedLine> wrap_paragraph(
     throw std::invalid_argument("wrap parameters");
   std::vector<WrappedLine> result;
   float top = 0;
-  auto space = fonts.shape("  x", textLimits::spaceProbeWidth, false, size)->caret(2).x / 2;
+  auto space = fonts.checked_shape("  x", textLimits::spaceProbeWidth, false, size)->caret(2).x / 2;
   for (size_t start = 0;;) {
     auto end = text.find_first_of("\r\n", start);
     if (end == text.npos)
@@ -409,10 +452,11 @@ std::vector<WrappedLine> wrap_paragraph(
     float indent = 0;
     if (mode != IndentAdjustment::none) {
       if (blanks != start)
-        indent =
-            fonts.shape(std::string(text.substr(start, blanks - start)) + "x", textLimits::unwrappedWidth, false, size)
-                ->caret(blanks - start)
-                .x;
+        indent = fonts
+                     .checked_shape(
+                         std::string(text.substr(start, blanks - start)) + "x", textLimits::unwrappedWidth, false, size)
+                     ->caret(blanks - start)
+                     .x;
       if (mode == IndentAdjustment::extra)
         indent += space * static_cast<float>(extra);
       indent = std::clamp(indent, 0.f, std::max(0.f, width - space));
@@ -420,7 +464,7 @@ std::vector<WrappedLine> wrap_paragraph(
     auto cursor = start;
     for (;;) {
       float offset = cursor == start ? 0 : indent;
-      auto layout = fonts.shape(std::string(text.substr(cursor, end - cursor)), width - offset, true, size);
+      auto layout = fonts.checked_shape(std::string(text.substr(cursor, end - cursor)), width - offset, true, size);
       auto lines = layout->lines();
       if (lines.empty()) {
         result.push_back({cursor, end, offset, top, size});
@@ -478,10 +522,13 @@ void TextClient::move_caret(bool right, bool extend) {
   if (marked)
     unmark();
   auto r = current.selected;
-  size_t pos = right ? r.last : r.first;
-  if (extend || r.first == r.last) {
-    pos = layout->adjacent_stop(pos, right);
+  if (extend) {
+    select_with_anchor(selection_anchor(), layout->adjacent_stop(selection_head(), right));
+    return;
   }
-  select(extend ? TextRange{std::min(pos, r.first), std::max(pos, r.last)} : TextRange{pos, pos});
+  auto pos = right ? r.last : r.first;
+  if (r.first == r.last)
+    pos = layout->adjacent_stop(pos, right);
+  select({pos, pos});
 }
 }  // namespace gpui

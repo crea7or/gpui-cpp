@@ -1,3 +1,4 @@
+#include "../../src/core/caught.h"
 #include <gpui/assets.h>
 #include <gpui/image_frames.h>
 #include <gpui/scene_cache.h>
@@ -106,7 +107,8 @@ PORT(91) {
   };
   try {
     d.decode(bmp(), "image/x");
-  } catch (const std::domain_error& e) {
+  } catch (const std::domain_error&) {
+    const auto& e = gpui::detail::caught<std::domain_error>();
     REQUIRE(std::string(e.what()) == "codec");
     return;
   }

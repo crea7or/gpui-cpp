@@ -2,6 +2,7 @@
 #include <gpui/graphics.h>
 
 #include <filesystem>
+#include <deque>
 #include <unordered_set>
 namespace gpui {
 struct ShadowGeometry {
@@ -193,22 +194,39 @@ struct FontSamples {
 };
 template <class K, class V>
 class RasterCache {
+  detail::CacheLoads loads;
   size_t limit;
   std::map<K, V> values;
+  std::deque<K> order;
 
  public:
-  explicit RasterCache(size_t n) : limit(n) {}
-  void fonts_changed() { values.clear(); }
+  explicit RasterCache(size_t n = uiDefaults::layoutCacheCapacity) : limit(n) {}
+  void fonts_changed() {
+    values.clear();
+    order.clear();
+  }
   size_t size() const { return values.size(); }
   template <class F>
   V get(K key, F make) {
     if (auto it = values.find(key); it != values.end())
       return it->second;
-    auto result = make();
+    auto result = loads.load(make, [&] {
+      return values.contains(key);
+    });
     if (limit) {
-      if (size() >= limit)
-        values.erase(values.begin());
-      values.emplace(key, result);
+      // Key order says nothing about age. Preserve the most recent
+      // insertions even when glyph IDs arrive in descending order.
+      order.push_back(key);
+      try {
+        values.emplace(key, result);
+      } catch (...) {
+        order.pop_back();
+        throw;
+      }
+      if (size() > limit) {
+        values.erase(order.front());
+        order.pop_front();
+      }
     }
     return result;
   }

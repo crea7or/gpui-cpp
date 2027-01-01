@@ -89,7 +89,15 @@ class KeyDispatch {
         insert(e.text);
       return true;
     }
-    auto result = bindings.press(context, {e.code, e.control, e.shift, e.alt}, now);
+    bool restarted = false;
+    auto result = bindings.press_impl(context, {e.code, e.control, e.shift, e.alt, e.win}, now, restarted);
+    if (restarted) {
+      auto replay = std::exchange(buffered, {});
+      suspended = false;
+      pauseOwner.reset();
+      if (insert && !replay.empty())
+        insert(replay);
+    }
     if (bindings.pending()) {
       buffered += e.text;
       if (!prior && pendingChanged)
@@ -167,7 +175,7 @@ class WindowKeymap {
   bool has_complete_binding(const Event& key) const {
     if (key.kind != Kind::key_down)
       return false;
-    const Stroke stroke{key.code, key.control, key.shift, key.alt};
+    const Stroke stroke{key.code, key.control, key.shift, key.alt, key.win};
     return !dispatch.bindings.bindings_for_input(std::span{&stroke, 1}, tags()).empty();
   }
   bool dispatch_keystroke(Event e, Tick now) {

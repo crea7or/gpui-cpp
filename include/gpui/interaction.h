@@ -117,7 +117,7 @@ struct ClickEvent {
       return position();
     return {};
   }
-  Modifiers modifiers() const { return is_mouse() ? Modifiers{up.control, up.shift, up.alt} : Modifiers{}; }
+  Modifiers modifiers() const { return is_mouse() ? Modifiers{up.control, up.shift, up.alt, up.win} : Modifiers{}; }
 };
 class KeybindingKeystroke {
   Stroke stroke;
@@ -428,6 +428,10 @@ struct Keymap {
         bindings.snapshot = bindings.items;
       contexts.clear();
       strokes.clear();
+      if (bindings.size() < contexts.capacity() / 4)
+        decltype(contexts){}.swap(contexts);
+      if (bindings.size() < strokes.capacity() / 4)
+        decltype(strokes){}.swap(strokes);
       bindings.dirty = false;
       ++revision;
     }
@@ -509,6 +513,8 @@ struct Keymap {
   std::span<const StrokeSlot> starting_with(const Stroke& key) const;
   // Requires a version() call since the last change to the bindings.
   std::vector<size_t> candidates(std::string_view context, std::span<const Stroke> start, Id action) const;
+  friend class KeyDispatch;
+  std::optional<Id> press_impl(std::string_view, Stroke, Tick, bool&);
   uint64_t pendingVersion = 0;
   bool paused = false;
   Tick remaining{};

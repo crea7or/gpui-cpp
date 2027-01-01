@@ -63,10 +63,12 @@ int main(int argc, char** argv) {
         R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><rect width="4" height="4" fill="red"/></svg>)",
         4,
         4);
-    CHECK(!sprites.valid(tile) && sprites.valid(mask) && sprites.extract(mask)->bgra[0] == 255);
+    CHECK(sprites.valid(tile) && sprites.extract(tile)->bgra == bitmap->bgra && sprites.valid(mask) &&
+          sprites.extract(mask)->bgra[0] == 255);
     auto retained = sprites.snapshot();
     sprites.clear();
-    CHECK(retained->bgra[0] && sprites.take_glyphs_invalidated() && !sprites.take_glyphs_invalidated());
+    CHECK(retained->bgra[2] == 255 && !sprites.valid(mask) && !sprites.valid(tile) &&
+          sprites.take_glyphs_invalidated() && !sprites.take_glyphs_invalidated());
     CHECK(bitmap->width == 2 && bitmap->height == 1 && bitmap->bgra[2] == 255 && bitmap->bgra[5] == 128 &&
           bitmap->bgra[7] == 128);
     try {
@@ -82,6 +84,17 @@ int main(int argc, char** argv) {
         32,
         32);
     CHECK(icon->bgra[0] == 255 && icon->bgra[3] == 255);
+    auto local = rasterize_svg(
+        R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><defs><rect id="box" width="2" height="2" fill="red"/></defs><use href="#box" x="2"/></svg>)",
+        4,
+        4);
+    CHECK(!local->bgra[3] && local->bgra[10] == 255 && local->bgra[11] == 255);
+    for (auto invalid : {R"(<svg><use href="file.svg#box"/></svg>)", R"(<svg><use id="box" href="#box"/></svg>)"}) {
+      try {
+        rasterize_svg(invalid, 4, 4);
+        return 1;
+      } catch (const std::invalid_argument&) {}
+    }
     using Op = PathCommand::Op;
     constexpr size_t curveCommands = 5;
     std::array<PathCommand, curveCommands> curve{{{Op::move, {4, 4}},

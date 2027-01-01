@@ -3,6 +3,9 @@
 #define NOMINMAX
 #include <gpui/d3d11_renderer.h>
 #include <gpui/graphics.h>
+#include <gpui/host_services.h>
+#include <gpui/text_frames.h>
+#include <gpui/shaped_line.h>
 #include <gpui/text.h>
 #include <gpui/ui.h>
 #include <gpui/windows_graphics.h>
@@ -38,6 +41,67 @@ struct Recorder {
   ~Recorder() { diagnostics::recording() = nullptr; }
   unsigned take() { return std::exchange(timings.textLayouts, 0u); }
 };
+void retention() {
+  // Exercise the normal policy without substituting tiny test capacities.
+  ImageCache cache;
+  auto pixel = [] {
+    return std::make_shared<Image>(1, 1, std::vector<unsigned char>{4, 8, 16, 255});
+  };
+  auto held = cache.get_or_insert("held", pixel);
+  for (size_t i = 0; i < ImageCache::maxEntries * 2; ++i)
+    cache.get_or_insert(std::to_string(i), pixel);
+  require(cache.len() == ImageCache::maxEntries && !cache.contains("held") && held->bgra.at(0) == 4,
+          "bounded keys and independent ownership");
+  const auto peak = cache.len();
+  for (size_t i = 0; i < 4 * peak; ++i)
+    cache.get_or_insert("hot", pixel);
+  require(cache.len() == 1 && cache.texture_bytes() == 4, "shed inactive keys");
+  auto big = [] {
+    return std::make_shared<Image>(512, 512, std::vector<unsigned char>(512 * 512 * 4, 255));
+  };
+  for (unsigned i = 0; i < 100; ++i)
+    cache.get_or_insert(std::to_string(i), big);
+  require(cache.texture_bytes() <= Image::maxBytes && cache.len() > 1 && !cache.contains("0"), "default image budget");
+  cache.remove("99");
+  cache.clear();
+  require(cache.get_or_insert("new", pixel)->width == 1 && cache.texture_bytes() == 4, "account after removal");
+  auto all = ImageCache::retain_all();
+  for (size_t i = 0; i <= peak; ++i)
+    all->get_or_insert(std::to_string(i), pixel);
+  require(all->len() > peak && all->contains("0"), "explicit retention");
+  RasterCache<int, int> raster;
+  int loads = 0;
+  auto read = [&](int id) {
+    return raster.get(id, [&] {
+      ++loads;
+      return id;
+    });
+  };
+  for (int i = 0; i < int(uiDefaults::layoutCacheCapacity); ++i)
+    read(i);
+  for (int i = -1; i >= -64; --i)
+    read(i);
+  auto before = loads;
+  for (int i = -1; i >= -64; --i)
+    require(read(i) == i, "descending key value");
+  require(loads == before, "descending keys reuse");
+  NoopTextSystem system;
+  LayoutCache layout(system);
+  std::vector<LayoutCache::Value> heldLines;
+  for (int i = 0; i < 10000; ++i)
+    heldLines.push_back(layout.layout_line(std::to_string(i)));
+  require(layout.size() < heldLines.size() && heldLines.front()->original_text() == "0", "external layout ownership");
+  heldLines.clear();
+  for (int i = 0; i < 10000; ++i)
+    layout.layout_line("hot");
+  require(layout.size() <= uiDefaults::layoutCacheCapacity, "release pinned layouts");
+  FontMeasurements fonts;
+  auto face = fonts.resolve("Segoe UI");
+  for (int i = 0; i < 1000; ++i)
+    fonts.measure(face, 10.f + float(i) / 64);
+  require(fonts.metrics.size() <= uiDefaults::layoutCacheCapacity && fonts.measure(face, 14).ascent > 0,
+          "zoom keeps font and bounds metrics");
+}
 void labels() {
   constexpr unsigned width = 1600, height = 1000;
   D3D11HeadlessRenderer renderer(Mode::warp);
@@ -209,12 +273,166 @@ void lifetimes() {
   Scene huge;
   huge.add(text(7, {0, 0, 2304, 2048}, std::string(500, 'W')));
   renderer->resize(2304, 2048);
+  stats.take();
   renderer->draw(huge, 1);
-  require(stats.timings.transientBytes > 16 * 1024 * 1024, "over-budget label bypasses retained storage");
+  require(stats.take() == 1, "label above the idle budget");
+  renderer->draw(huge, 1);
+  require(!stats.take(), "visible label above the idle budget stays cached");
   renderer->draw({}, 1);
-  auto first = stats.timings.transientBytes;
   renderer->draw(huge, 1);
-  require(stats.timings.transientBytes == 2 * first, "transient texture recreated on demand");
+  require(!stats.take(), "one hidden surface of text is kept");
+  auto other = huge;
+  for (Id id : {8, 9}) {
+    other.nodes[0].id = id;
+    renderer->draw(other, 1);
+  }
+  renderer->draw(huge, 1);
+  require(stats.take() == 3, "older hidden text is released");
+}
+// Content that stays on screen is never laid out or uploaded again, whatever
+// it needs. Only content that left the screen counts against the budgets.
+void visible_content() {
+  constexpr unsigned width = 2600, height = 1800;
+  D3D11Session session(Mode::warp);
+  auto renderer = session.create_renderer(width, height);
+  Recorder recorder;
+  auto draw = [&](const Scene& scene) {
+    return renderer->render_to_image(scene);
+  };
+  auto steady = [&](const Scene& scene, const std::string& name) {
+    auto first = draw(scene);
+    recorder.take();
+    recorder.timings.spriteUploads = 0;
+    for (int i = 0; i < 3; ++i)
+      require(draw(scene) == first, name + ": pixels");
+    require(!recorder.take() && !recorder.timings.spriteUploads, name + ": unchanged frame repeats work");
+  };
+  auto rows = [](float w, unsigned count, size_t letters, Id first = 1) {
+    Scene scene;
+    for (unsigned i = 0; i < count; ++i)
+      scene.add(text(first + i, {0, float(i) * 20, w, 20}, std::to_string(i) + " " + std::string(letters, 'm')));
+    return scene;
+  };
+  auto lines = rows(float(width), height / 20, 600);  // 18.7 MB of pixels.
+  steady(lines, "full window of long lines");
+  // Some of these fit whole. The others keep only their visible part.
+  steady(rows(7000, height / 20, 600), "lines wider than the window");
+
+  draw(lines);
+  draw({});
+  recorder.take();
+  draw(lines);
+  require(!recorder.take(), "one hidden window of lines is kept");
+  draw(rows(float(width), height / 20, 600, 1000));
+  draw(rows(float(width), height / 20, 600, 2000));
+  recorder.take();
+  draw(lines);
+  require(recorder.take() == height / 20, "older hidden lines are released");
+
+  auto images = [](unsigned count, unsigned w, unsigned h) {
+    Scene scene;
+    for (unsigned i = 0; i < count; ++i) {
+      Element e{Id(i + 1), {float(i % 50) * 20, float(i / 50) * 20, 16, 16}};
+      e.image = std::make_shared<Image>(
+          w, h, std::vector<unsigned char>(size_t(w) * h * 4, static_cast<unsigned char>(i + 1)));
+      scene.add(e);
+    }
+    return scene;
+  };
+  auto icons = images(300, 1, 1);
+  steady(icons, "more images than the idle limit");
+  draw({});
+  recorder.timings.spriteUploads = 0;
+  draw(icons);
+  require(recorder.timings.spriteUploads == 300 - 128, "hidden images return to the idle limit");
+  steady(images(3, 1500, 1000), "more image data than the idle budget");
+  // Replacing every image must not accumulate the earlier ones.
+  for (int i = 0; i < 4; ++i)
+    draw(images(200, 1, 1));
+  recorder.timings.spriteUploads = 0;
+  draw(icons);
+  require(recorder.timings.spriteUploads == 300, "replaced images are evicted oldest first");
+
+  // Images give way while graphics memory is scarce, and recover afterwards.
+  constexpr uint64_t megabyte = 1024 * 1024;
+  auto photos = images(5, 1500, 1000);
+  auto expected = draw(photos);
+  {
+    gpui::detail::ScopeExit restore{[] {
+      diagnostics::video_memory().reset();
+    }};
+    diagnostics::video_memory() = diagnostics::VideoMemory{60 * megabyte, 50 * megabyte};
+    draw(icons);
+    for (int i = 0; i < 2; ++i) {
+      recorder.timings.spriteUploads = 0;
+      require(draw(photos) == expected, "images above the memory budget");
+      require(recorder.timings.spriteUploads > 0, "scarce graphics memory limits the cache");
+    }
+  }
+  steady(photos, "images after memory pressure");
+}
+// The label atlas follows the labels on screen instead of a fixed page count.
+void adaptive() {
+  D3D11Session session(Mode::warp);
+  Recorder recorder;
+  const std::string filler(300, 'm');
+  auto grid = [&](unsigned width, unsigned height, unsigned columns, int firstRow = 0) {
+    Scene scene;
+    const auto cell = float(width) / float(columns);
+    for (int row = 0; row < int(height / 20); ++row)
+      for (unsigned column = 0; column < columns; ++column)
+        scene.add(text(Id(row) * columns + column + 1,
+                       {float(column) * cell, float(row) * 20, cell - 4, 20},
+                       std::to_string(row + firstRow) + ":" + std::to_string(column) + " " + filler));
+    return scene;
+  };
+  // These need 10 and 15 pages. The first also wastes half of each shelf.
+  for (auto [width, height, columns] : {std::array{2880u, 1800u, 5u}, std::array{3840u, 2160u, 6u}}) {
+    auto renderer = session.create_renderer(width, height);
+    auto scene = grid(width, height, columns);
+    const auto count = unsigned(scene.nodes.size());
+    recorder.take();
+    auto first = renderer->render_to_image(scene);
+    require(recorder.take() == count, "each label is laid out once in the first dense frame");
+    for (int i = 0; i < 3; ++i)
+      require(renderer->render_to_image(scene) == first, "dense label pixels");
+    require(!recorder.take(), "unchanged dense frame repeats work");
+
+    // Scrolling lays out the new rows and little else.
+    constexpr int scrolled = 60;
+    for (int row = 1; row <= scrolled; ++row)
+      renderer->draw(grid(width, height, columns, row), 1);
+    require(recorder.take() <= scrolled * columns * 2, "dense scrolling repeats little work");
+    auto last = grid(width, height, columns, scrolled);
+    require(renderer->render_to_image(last) == session.create_renderer(width, height)->render_to_image(last),
+            "scrolled dense pixels");
+  }
+  // Fixed headings share pages with text that changes in every frame. Reuse
+  // those pages, so the atlas does not grow while the content does not.
+  auto renderer = session.create_renderer(2880, 1800);
+  auto changing = [&](int step) {
+    auto scene = grid(2880, 1800, 5, step * 1000);
+    for (size_t i = 0; i < scene.nodes.size(); i += 20)
+      scene.nodes[i].text = "heading " + std::to_string(i) + filler;
+    renderer->draw(scene, 1);
+  };
+  for (int step = 0; step < 12; ++step)
+    changing(step);
+  recorder.timings.textureAllocations = 0;
+  for (int step = 12; step < 30; ++step)
+    changing(step);
+  const auto allocated = recorder.timings.textureAllocations;
+  require(allocated <= 18 * 12, "changing text does not grow the atlas");
+
+  // More labels than the reserve, all visible.
+  Scene many;
+  for (int i = 0; i < 10000; ++i)
+    many.add(text(Id(i + 1), {float(i % 100) * 28, float(i / 100) * 16, 27, 15}, std::to_string(i)));
+  recorder.take();
+  renderer->draw(many, 1);
+  require(recorder.take() == 10000, "each of many labels is laid out once");
+  renderer->draw(many, 1);
+  require(!recorder.take(), "many visible labels stay cached");
 }
 void culling() {
   D3D11HeadlessRenderer renderer(Mode::warp);
@@ -397,17 +615,159 @@ void vectors() {
   auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin);
   std::cout << "500 icons in " << spent.count() << " ms\n";
 }
+// Rows of the image that hold a pixel accepted by the predicate.
+template <class F>
+unsigned inked_rows(const std::vector<unsigned char>& image, unsigned width, F accept) {
+  unsigned rows = 0;
+  const auto stride = size_t(width) * 4;
+  for (size_t at = 0; at < image.size(); at += stride)
+    for (size_t x = 0; x < stride; x += 4)
+      if (accept(std::span(image).subspan(at + x, 4))) {
+        ++rows;
+        break;
+      }
+  return rows;
+}
+void highlights() {
+  D3D11HeadlessRenderer renderer(Mode::warp);
+  const std::string value = "HHHH";
+  auto height = [&](std::optional<float> size, bool highlighted) {
+    StyledText styled;
+    styled.text = value;
+    Highlight bold{{0, value.size()}, true, {}, {}, {}, size};
+    if (highlighted)
+      styled.with_highlights(std::span(&bold, 1));
+    auto e = styled.element(1, {0, 0, 300, 80});
+    e.fontSize = 40;
+    e.radius = 0;
+    e.color = 0xffffff;
+    e.foreground = 0;
+    Scene s;
+    s.add(e);
+    return inked_rows(bytes(renderer.render_scene_to_image(s, 300, 80)), 300, [](auto pixel) {
+      return pixel[1] < 128;
+    });
+  };
+  const auto plain = height({}, false);
+  require(plain > 20, "large letters");
+  require(height({}, true) == height(40.f, true), "highlighted letters keep their size");
+  require(height(16.f, true) < plain / 2, "an explicit highlight size");
+  auto system = windows_text();
+  Highlight bold{{0, 1}, true, {}, {}, {}, {}};
+  auto runs = combine_highlights(value, std::span(&bold, 1));
+  auto styled = system->shape_styled({value, 500, false, 40, false, runs});
+  require(styled->bounds().h == system->shape(value, 500, false, 40)->bounds().h, "measured size");
+}
+void insets() {
+  D3D11HeadlessRenderer renderer(Mode::warp);
+  auto draw = [&](std::string value, bool inner, float radius = 0) {
+    auto e = text(1, {10, 10, 160, 60}, std::move(value));
+    e.color = 0x4080c0;
+    e.radius = radius;
+    if (inner) {
+      BoxShadow shadow;
+      shadow.blur = 12;
+      shadow.opacity = .8f;
+      e.shadows.push_back(shadow.inset());
+    }
+    Scene s;
+    s.add(e);
+    return bytes(renderer.render_scene_to_image(s, 180, 80));
+  };
+  auto level = [](const std::vector<unsigned char>& image, size_t x, size_t y) {
+    return int(image.at(4 * (y * 180 + x) + 1));
+  };
+  for (auto value : {"", "Text"}) {
+    auto plain = draw(value, false), shaded = draw(value, true);
+    // The fill is fully opaque, so only the shadow can darken an edge.
+    for (auto [x, y] : {std::pair<size_t, size_t>{90, 10}, {90, 69}, {10, 40}, {169, 40}})
+      require(level(plain, x, y) == 128 && level(shaded, x, y) < 110, "inner shadow on every edge");
+    require(level(shaded, 90, 66) == level(draw(value, true, 1), 90, 66), "square and rounded elements agree");
+  }
+}
+void clips() {
+  D3D11HeadlessRenderer renderer(Mode::warp);
+  auto draw = [&](std::optional<Rect> clip) {
+    auto e = text(1, {10, 10, 100, 40}, "Clip");
+    e.clip = clip;
+    Scene s;
+    s.add(e);
+    return bytes(renderer.render_scene_to_image(s, 120, 60));
+  };
+  const auto whole = draw({});
+  for (float extent : {1e6f, 3e9f, 1e20f}) {
+    require(draw(Rect{0, 0, extent, extent}) == whole, "distant clip corner");
+    require(draw(Rect{-extent, -extent, 2 * extent, 2 * extent}) == whole, "clip around the origin");
+    require(draw(Rect{extent, extent, extent, extent}) == draw(Rect{0, 0, 0, 0}), "clip outside the surface");
+  }
+  require(draw(Rect{0, 0, 60, 60}) != whole, "an ordinary clip still applies");
+}
+void svg_text() {
+  auto draw = [](const std::string& attributes) {
+    ParsedSvg svg(
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 50'><text x='4' y='36' font-size='32' "
+        "font-family='Segoe UI' " +
+        attributes + ">Hill</text></svg>");
+    return svg.render(200, 50)->bgra;
+  };
+  auto ink = [](const std::vector<unsigned char>& image) {
+    size_t sum = 0;
+    for (size_t i = 3; i < image.size(); i += 4)
+      sum += image[i];
+    return sum;
+  };
+  const auto plain = draw("");
+  require(ink(plain) > 0, "SVG letters");
+  require(ink(draw("font-weight='bold'")) > ink(plain) * 6 / 5, "bold SVG text");
+  require(draw("font-weight='700'") == draw("font-weight='bold'"), "numeric weight");
+  require(draw("font-style='italic'") != plain, "italic SVG text");
+  // The strongest pixel of the letters shows the fill color.
+  auto color = [&](const std::string& fill) {
+    auto image = draw("fill='" + fill + "'");
+    std::array<int, 4> result{};
+    for (size_t i = 0; i < image.size(); i += 4)
+      if (image[i + 3] > result[3])
+        result = {image[i + 2], image[i + 1], image[i], image[i + 3]};
+    require(result[3] == 255, fill + ": solid letters");
+    return std::array{result[0], result[1], result[2]};
+  };
+  using Rgb = std::array<int, 3>;
+  for (auto [fill, expected] : {std::pair<std::string, Rgb>{"#f00", {255, 0, 0}},
+                                {"#12ab34", {18, 171, 52}},
+                                {"green", {0, 128, 0}},
+                                {"rgb(255,0,0)", {255, 0, 0}},
+                                {"white", {255, 255, 255}},
+                                {"red", {255, 0, 0}},
+                                {"blue", {0, 0, 255}},
+                                {"nonsense", {0, 0, 0}}})
+    require(color(fill) == expected, "SVG text color " + fill);
+  require(!ink(draw("fill='none'")), "unpainted text");
+  // A supplied face chooses the weight.
+  ParsedSvg overlay("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 50'></svg>");
+  auto face = [&](unsigned weight) {
+    overlay.labels = {{L"Hill", std::make_shared<WindowsFont>("Segoe UI", weight), {4, 0, 190, 50}, 32, 0}};
+    return ink(overlay.render(200, 50)->bgra);
+  };
+  require(face(700) > face(400) * 6 / 5, "bold supplied face");
+}
 }  // namespace
 int main(int argc, char** argv) try {
   auto arguments = std::span(argv, size_t(argc));
   const std::string_view section = argc > 1 ? arguments[1] : "";
   for (auto [name, run] : {std::pair{"labels", labels},
+                           {"retention", retention},
                            {"lifetimes", lifetimes},
+                           {"visible", visible_content},
+                           {"adaptive", adaptive},
                            {"readback", readback_reuse},
                            {"culling", culling},
                            {"utf8", utf8},
                            {"shaping", shaping},
-                           {"vectors", vectors}})
+                           {"vectors", vectors},
+                           {"highlights", highlights},
+                           {"insets", insets},
+                           {"clips", clips},
+                           {"svgtext", svg_text}})
     if (section == name) {
       run();
       std::cout << name << " passed\n";

@@ -28,6 +28,21 @@
 #include <vector>
 namespace gpui {
 namespace detail {
+// Updates are in-place. If a callback throws, observers still need to
+// re-read the state. Do not retry delivery if notification itself failed.
+template <class F, class Notify>
+decltype(auto) invoke_update(F&& update, Notify&& notify) {
+  try {
+    return std::forward<F>(update)();
+  } catch (...) {
+    try {
+      notify();
+    } catch (...) {
+      // Preserve the original application error.
+    }
+    throw;
+  }
+}
 template <class F>
 class ScopeExit final {
   F cleanup;
@@ -178,7 +193,8 @@ inline Tick monotonic_now() {
 // Posters may hold the queue while its application is being destroyed. Closing
 // keeps every accepted job on the UI thread. A refused job stays with its poster.
 struct Queue {
-  using Entry = std::variant<Job, detail::Delivery, detail::SingleDelivery>;
+  // A shared job can be withdrawn before it is due.
+  using Entry = std::variant<Job, detail::Delivery, detail::SingleDelivery, std::shared_ptr<Job>>;
   std::mutex mutex;
   std::multimap<Tick, Entry> pending;
   std::queue<Job> idle;
@@ -197,6 +213,19 @@ struct Queue {
     if (signal)
       signal();
     return true;
+  }
+  // Removes a shared job that has not started. Does nothing if it has.
+  void withdraw(Tick due, const std::shared_ptr<Job>& job) {
+    // Captured values may use the queue while they are destroyed, so release
+    // them outside the lock.
+    decltype(pending)::node_type dropped;
+    std::lock_guard lock(mutex);
+    auto [first, last] = pending.equal_range(due);
+    for (auto it = first; it != last; ++it)
+      if (auto* shared = std::get_if<std::shared_ptr<Job>>(&it->second); shared && *shared == job) {
+        dropped = pending.extract(it);
+        return;
+      }
   }
   bool when_idle(Job f) {
     std::function<void()> signal;
@@ -477,7 +506,12 @@ class App {
   template <class T>
   void notify_global() {
     check();
-    auto found = globalObservers.find(typeid(T));
+    enqueue_global_observers(typeid(T));
+  }
+
+ private:
+  void enqueue_global_observers(std::type_index type) {
+    auto found = globalObservers.find(type);
     if (found == globalObservers.end())
       return;
     auto& subscriptions = found->second;
@@ -490,6 +524,8 @@ class App {
           (*fn)();
       });
   }
+
+ public:
   template <class T, class F>
   auto update_global(F&& fn) {
     auto& value = global<T>();
@@ -499,12 +535,18 @@ class App {
     }};
     using R = std::invoke_result_t<F, T&>;
     static_assert(!std::is_reference_v<R>);
+    auto change = [&]() -> R {
+      return std::invoke(std::forward<F>(fn), value);
+    };
+    auto notify = [&] {
+      notify_global<T>();
+    };
     if constexpr (std::is_void_v<R>) {
-      std::invoke(std::forward<F>(fn), value);
-      notify_global<T>();
+      detail::invoke_update(change, notify);
+      notify();
     } else {
-      auto result = std::invoke(std::forward<F>(fn), value);
-      notify_global<T>();
+      auto result = detail::invoke_update(change, notify);
+      notify();
       return result;
     }
   }
@@ -530,7 +572,9 @@ class App {
     check();
     if (!updatingGlobals.empty())
       throw std::logic_error("global already borrowed");
-    globals.clear();
+    auto removed = std::exchange(globals, {});
+    for (const auto& item : removed)
+      enqueue_global_observers(item.first);
   }
   template <class T>
   T& global() {
@@ -600,6 +644,7 @@ class App {
     bool ran = false;
     while (limit--) {
       Job f;
+      std::shared_ptr<Job> shared;
       std::weak_ptr<void> subject;
       std::weak_ptr<Job> observer;
       bool delivery = false;
@@ -625,6 +670,9 @@ class App {
             observer = std::move(single->observer);
             subject = std::move(single->subject);
             queue->pending.erase(i);
+          } else if (auto* job = std::get_if<std::shared_ptr<Job>>(&i->second)) {
+            shared = std::move(*job);
+            queue->pending.erase(i);
           } else {
             f = std::move(std::get<Job>(i->second));
             queue->pending.erase(i);
@@ -633,6 +681,8 @@ class App {
       }
       if (delivery)
         deliver(subject, observer);
+      else if (shared)
+        (*shared)();
       else
         f();
       ran = true;
@@ -646,6 +696,18 @@ template <class T>
 class Entity {
   struct State {
     std::vector<std::weak_ptr<Job>> release;
+    // Drop ended subscriptions before the list grows. Doubling the capacity
+    // when most are active keeps the cost per subscription constant.
+    void add_release(const std::shared_ptr<Job>& job) {
+      if (release.size() == release.capacity()) {
+        std::erase_if(release, [](const auto& weak) {
+          return weak.expired();
+        });
+        if (release.size() > release.capacity() / 2)
+          release.reserve(release.capacity() * 2);
+      }
+      release.push_back(job);
+    }
     std::weak_ptr<detail::Registry> registry;
     EntityId id{};
     T value;
@@ -773,7 +835,7 @@ class Entity {
   std::shared_ptr<Job> on_release(App& app, F callback) {
     check(app);
     auto sub = std::make_shared<Job>(std::move(callback));
-    state->release.push_back(sub);
+    state->add_release(sub);
     return sub;
   }
   std::shared_ptr<Job> observe(App& a, Job f) {
@@ -814,8 +876,15 @@ class Entity {
     auto original = *this;
     // A callback can mutate the model even when it subsequently throws.
     ++s->revision;
-    f(s->value);
-    original.enqueue_observers(a);
+    auto deliver = [&] {
+      original.enqueue_observers(a);
+    };
+    detail::invoke_update(
+        [&] {
+          f(s->value);
+        },
+        deliver);
+    deliver();
   }
   void write(App& a, T value) const {
     update(a, [&](T& target) {
@@ -1240,26 +1309,38 @@ class PriorityChannel {
     return value;
   }
 };
+// Cancelling, restarting or destroying a timer destroys its waiting callback.
 class Timer {
-  std::shared_ptr<int> lease;
+  std::weak_ptr<Queue> queue;
+  std::weak_ptr<Job> job;
+  Tick due{};
 
  public:
   Timer() = default;
-  ~Timer() = default;
+  ~Timer() { cancel(); }
   Timer(const Timer&) = delete;
   Timer& operator=(const Timer&) = delete;
   Timer(Timer&&) = delete;
   Timer& operator=(Timer&&) = delete;
-  void cancel() { lease.reset(); }
-  void schedule(App& app, Tick due, Job callback) {
+  void cancel() {
+    // The callback may own this timer. Leave no member to touch once it is
+    // destroyed.
+    const auto waiting = std::exchange(job, {});
+    const auto target = std::exchange(queue, {}).lock();
+    const auto time = due;
+    if (auto pinned = waiting.lock(); pinned && target)
+      target->withdraw(time, pinned);
+  }
+  void schedule(App& app, Tick when, Job callback) {
     app.check();
-    lease = std::make_shared<int>(0);
-    app.defer(
-        [weak = std::weak_ptr(lease), job = std::move(callback)]() mutable {
-          if (weak.lock())
-            job();
-        },
-        due);
+    auto next = std::make_shared<Job>(std::move(callback));
+    const auto target = app.token().lock();
+    // Cancels the earlier callback last, since that may destroy this timer.
+    Timer previous;
+    previous.queue = std::exchange(queue, target);
+    previous.job = std::exchange(job, next);
+    previous.due = std::exchange(due, when);
+    target->post(when, std::move(next));
   }
 };
 // Drains accepted jobs on shutdown. A task exception travels through its

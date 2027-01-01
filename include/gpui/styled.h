@@ -210,23 +210,26 @@ class Styled {
     node.hidden = true;
     return *this;
   }
-  Styled& flex_basis(Length n) { return w(n); }
+  Styled& flex_basis(Length n) {
+    node.flexBasis = n.unit == Length::automatic ? std::nullopt : std::optional<Size>{{width(n), height(n)}};
+    return *this;
+  }
   Styled& flex_1() {
     node.style.grow = node.style.shrink = 1;
-    return w(gpui::px(0));
+    return flex_basis(gpui::px(0));
   }
   Styled& flex_auto() {
     node.style.grow = node.style.shrink = 1;
-    return w({});
+    return flex_basis({});
   }
   Styled& flex_initial() {
     node.style.grow = 0;
     node.style.shrink = 1;
-    return w({});
+    return flex_basis({});
   }
   Styled& flex_none() {
     node.style.grow = node.style.shrink = 0;
-    return w({});
+    return flex_basis({});
   }
   Styled& flex_row() {
     node.reverse = false;

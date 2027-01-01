@@ -166,6 +166,11 @@ class ApplicationHandle {
       if constexpr (write) {
         s->app.synchronous = nullptr;
         s->writing = false;
+        // An exception leaves notifications for changes that already happened.
+        try {
+          for (; !s->closed && !effects.empty(); effects.pop())
+            s->app.defer(std::move(effects.front()));
+        } catch (...) {}
       } else
         --s->readers;
     }};

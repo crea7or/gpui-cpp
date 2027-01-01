@@ -5,6 +5,7 @@
 // The following Windows SDK headers depend on windows.h.
 #include <dwrite_3.h>
 #include <gpui/desktop.h>
+#include "../../cache_probe.h"
 #include <wrl/client.h>
 
 #include <cmath>
@@ -58,7 +59,14 @@ std::string fallback_family(char32_t point, std::span<const std::string> choices
 }
 void prewarm_fonts(std::span<const std::string> families, float size) {
   static thread_local FontCatalog warm;
+  const auto before = warm.size();
   warm.prewarm(families, size);
+  if (auto* p = diagnostics::cacheProbe) {
+    const auto added = warm.size() - before;
+    p->prewarm.misses += added;
+    p->prewarm.hits += families.size() - added;
+    p->prewarm.retained(warm.size());
+  }
 }
 struct WindowsFont::State {
   State(const State&) = delete;

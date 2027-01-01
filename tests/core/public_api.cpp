@@ -1,3 +1,4 @@
+#include "../../src/core/caught.h"
 #include <gpui/collections.h>
 #include <gpui/elements.h>
 #include <gpui/motion.h>
@@ -194,11 +195,11 @@ void runtime_contracts() {
   auto weak = handle.to_async();
   handle.read([&](const App& a) {
     check(a.global<int>() == 7 && a.try_global<double>() == nullptr, "global access");
-    check(!weak.try_update([](App&) {
-                 throw std::logic_error("entered writer");
-               })
-               .index(),
-          "write conflict");
+    bool entered = false;
+    auto attempt = weak.try_update([&](App&) {
+      entered = true;
+    });
+    check(!entered && !attempt.index() && std::get<0>(attempt) == AppAccessError::conflict, "write conflict");
     check(handle.read([](const App& b) {
       return b.global<int>();
     }) == 7,
@@ -216,11 +217,16 @@ void runtime_contracts() {
   check(std::get<1>(result) == 42 && effects == 1 && deferred == 0, "effect boundary");
   handle.pump();
   check(deferred == 1, "explicit pump");
+  bool caught = false;
   try {
-    handle.update([](App&) {
-      throw 1;
+    handle.update([](App& a) {
+      if (a.global<int>() == 7)
+        throw 1;
     });
-  } catch (int) {}
+  } catch (int) {
+    caught = gpui::detail::caught<int>() == 1;
+  }
+  check(caught, "update propagated failure");
   check(handle.try_read([](const App&) {}).index() == 1, "guard unwind");
   auto worker = handle.background_executor().submit([weak] {
     return weak.try_read([](const App&) {
@@ -280,7 +286,8 @@ void style_contracts() {
   });
   check(e.opacity == .25f, "Styled.styled");
   s.flex_basis(px(42));
-  check(n.style.width == 42 && n.explicitWidth, "Styled.flex_basis");
+  check(n.flexBasis->width == 42 && n.flexBasis->height == 42 && !n.explicitWidth, "Styled.flex_basis");
+  s.w(px(17));
   s.flex_grow(2);
   check(n.style.grow == 2, "Styled.flex_grow");
   s.flex_shrink(3);
@@ -607,13 +614,13 @@ void style_contracts() {
   s.debug_below();
   check(n.debugDescendants, "Styled.debug_below");
   s.flex_1();
-  check(n.explicitWidth && n.style.width == 0 && n.style.grow == 1, "Styled.flex_1");
+  check(n.flexBasis->width == 0 && n.style.width == 17 && n.style.grow == 1, "Styled.flex_1");
   s.flex_initial();
-  check(!n.explicitWidth && n.style.grow == 0 && n.style.shrink == 1, "Styled.flex_initial");
+  check(!n.flexBasis && n.style.width == 17 && n.style.grow == 0 && n.style.shrink == 1, "Styled.flex_initial");
   s.flex_auto();
-  check(!n.explicitWidth && n.style.grow == 1, "Styled.flex_auto");
+  check(!n.flexBasis && n.explicitWidth && n.style.grow == 1, "Styled.flex_auto");
   s.flex_none();
-  check(!n.style.grow && !n.style.shrink, "Styled.flex_none");
+  check(!n.flexBasis && n.style.width == 17 && !n.style.grow && !n.style.shrink, "Styled.flex_none");
   s.flex_grow_1();
   check(n.style.grow == 1, "Styled.flex_grow_1");
   s.flex_grow_0();
@@ -1256,7 +1263,8 @@ void platform_fixture_contracts() {
   bool named = false;
   try {
     (void)app.from_window(0);
-  } catch (const std::logic_error& e) {
+  } catch (const std::logic_error&) {
+    const auto& e = gpui::detail::caught<std::logic_error>();
     named = std::string(e.what()).find(std::to_string(w->window_id())) != std::string::npos;
   }
   check(named, "closed window identity");

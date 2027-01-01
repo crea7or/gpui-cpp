@@ -112,6 +112,26 @@ int main() {
         n += system->shape(s, lineWidth, false)->stops().size();
     return n;
   });
+  const std::string label = "Repeated label";
+  measure("repeat-label", [&] {
+    uint64_t stops = 0;
+    for (int i = 0; i < 10000; ++i)
+      stops += system->shape(label, 200, false)->stops().size();
+    ensure(stops == 10000 * (label.size() + 1));
+    return stops;
+  });
+  measure("icon-set", [] {
+    uint64_t total = 0;
+    for (int pass = 0; pass < 10; ++pass)
+      for (int width = 1; width <= 8; ++width) {
+        auto source = R"(<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width=")" +
+                      std::to_string(width) + R"(" height="16" fill="red"/></svg>)";
+        auto image = rasterize_svg(source, 16, 16);
+        ensure(image->bgra[4 * (width - 1) + 2] == 255 && image->bgra[4 * width + 3] == 0);
+        total += image->bgra.size();
+      }
+    return total;
+  });
   measure("svg", [] {
     constexpr int iconSize = 16;
     auto image = rasterize_svg(

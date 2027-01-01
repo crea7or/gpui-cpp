@@ -1,4 +1,5 @@
 #include <gpui/interaction.h>
+#include "../cache_probe.h"
 
 #include <array>
 #include <cmath>
@@ -152,19 +153,27 @@ std::string lower(std::string_view s) {
   return result;
 }
 // One context's condition in postfix order. Names view the source text.
+struct Predicate;
+std::vector<Predicate> parse_context(std::string_view, int depth = 0);
+bool matches_terms(std::span<const Predicate>, std::string_view);
 struct Predicate {
   struct Step {
-    enum class Op { tag, equals, differs, negate, both, either } op;
+    enum class Op { tag, equals, differs, negate, both, either, nested } op;
     std::string_view name = {}, value = {};
   };
   std::vector<Step> steps;
-  bool matches(std::string_view tags) const {
+  std::vector<std::vector<Predicate>> groups;
+  bool matches(std::string_view tags, std::string_view path) const {
+    size_t nested = 0;
     // Each nested group leaves at most two pending operands.
     std::array<bool, 2 * maxPredicateDepth + 2> stack{};
     size_t top = 0;
     using Op = Step::Op;
     for (auto& step : steps)
       switch (step.op) {
+        case Op::nested:
+          stack.at(top++) = matches_terms(groups.at(nested++), path);
+          break;
         case Op::negate:
           stack.at(top - 1) = !stack.at(top - 1);
           break;
@@ -201,6 +210,7 @@ struct PredicateParser {
   std::string_view text;
   std::vector<Predicate::Step> steps = {};
   int depth = 0;
+  std::vector<std::vector<Predicate>> groups = {};
   using Op = Predicate::Step::Op;
   void skip() {
     while (text.starts_with(' '))
@@ -229,7 +239,22 @@ struct PredicateParser {
     while (eat("!"))
       neg = !neg;
     if (eat("(")) {
-      expression();
+      size_t end = 0;
+      int level = 1;
+      bool hierarchy = false;
+      for (; end < text.size(); ++end) {
+        if (text[end] == '(')
+          ++level;
+        if (text[end] == ')' && --level == 0)
+          break;
+        hierarchy |= text[end] == '>';
+      }
+      if (hierarchy) {
+        groups.push_back(parse_context(text.substr(0, end), depth));
+        steps.push_back({Op::nested});
+        text.remove_prefix(end);
+      } else
+        expression();
       if (!eat(")"))
         throw std::invalid_argument("unclosed context");
     } else {
@@ -265,11 +290,11 @@ struct PredicateParser {
     skip();
     if (!text.empty())
       throw std::invalid_argument("unexpected context token");
-    return {std::move(steps)};
+    return {std::move(steps), std::move(groups)};
   }
 };
 // A '>' separates successive contexts from root to focused node.
-std::vector<Predicate> parse_context(std::string_view expr) {
+std::vector<Predicate> parse_context(std::string_view expr, int depth) {
   std::vector<Predicate> terms;
   if (expr.empty())
     return terms;
@@ -278,10 +303,24 @@ std::vector<Predicate> parse_context(std::string_view expr) {
     throw std::invalid_argument("context depth");
   for (;;) {
     auto split = expr.find('>');
+    if (split != expr.npos && expr.find('(') < split) {
+      int level = 0;
+      split = expr.npos;
+      for (size_t i = 0; i < expr.size(); ++i) {
+        if (expr[i] == '(')
+          ++level;
+        if (expr[i] == ')')
+          --level;
+        if (!level && expr[i] == '>') {
+          split = i;
+          break;
+        }
+      }
+    }
     auto term = expr.substr(0, split);
     if (term.find_first_not_of(' ') == term.npos)
       throw std::invalid_argument("missing context");
-    terms.push_back(PredicateParser{term}.parse());
+    terms.push_back(PredicateParser{term, {}, depth}.parse());
     if (split == expr.npos)
       return terms;
     expr.remove_prefix(split + 1);
@@ -294,14 +333,14 @@ bool matches_terms(std::span<const Predicate> terms, std::string_view tags) {
   auto last = [&] {
     return tags.substr(parent == tags.npos ? 0 : parent + 1);
   };
-  if (!terms.back().matches(last()))
+  if (!terms.back().matches(last(), tags))
     return false;
   for (auto term = terms.rbegin() + 1; term != terms.rend(); ++term) {
     bool found = false;
     while (!found && parent != tags.npos) {
       tags = tags.substr(0, parent);
       parent = tags.rfind('>');
-      found = term->matches(last());
+      found = term->matches(last(), tags);
     }
     if (!found)
       return false;
@@ -412,6 +451,10 @@ const Keymap::Context& Keymap::compiled(size_t slot) const {
   if (contexts.empty())
     contexts.resize(bindings.size());
   auto& entry = contexts.at(slot);
+  if (auto* p = diagnostics::cacheProbe) {
+    p->contexts.lookup(bool(entry));
+    p->contexts.retained(contexts.size(), contexts.capacity() * sizeof(contexts.front()));
+  }
   if (!entry)
     entry = std::make_shared<const Context>(bindings[slot].context);
   return *entry;
@@ -420,12 +463,16 @@ static uint64_t stroke_code(const Stroke& s) {
   return uint64_t(s.key) << 4 | uint64_t(s.ctrl) << 3 | uint64_t(s.alt) << 2 | uint64_t(s.shift) << 1 | uint64_t(s.win);
 }
 std::span<const Keymap::StrokeSlot> Keymap::starting_with(const Stroke& key) const {
+  if (auto* p = diagnostics::cacheProbe)
+    p->strokes.lookup(!strokes.empty());
   if (strokes.empty() && !bindings.empty()) {
     strokes.reserve(bindings.size());
     for (size_t i = 0; i < bindings.size(); ++i)
       strokes.emplace_back(stroke_code(bindings.items[i].first), i);
     std::sort(strokes.begin(), strokes.end());
   }
+  if (auto* p = diagnostics::cacheProbe)
+    p->strokes.retained(strokes.size(), strokes.capacity() * sizeof(strokes.front()));
   auto [first, last] = std::ranges::equal_range(strokes, stroke_code(key), {}, &StrokeSlot::first);
   return {first, last};
 }
@@ -538,9 +585,15 @@ std::vector<size_t> Keymap::candidates(std::string_view context, std::span<const
   return active;
 }
 std::optional<Id> Keymap::press(std::string_view context, Stroke key, Tick now) {
+  bool restarted = false;
+  return press_impl(context, key, now, restarted);
+}
+std::optional<Id> Keymap::press_impl(std::string_view context, Stroke key, Tick now, bool& restarted) {
   auto v = version();
-  if (expired(now) || scope != context || pendingVersion != v)
+  if (expired(now) || scope != context || pendingVersion != v) {
+    restarted = pending();
     reset();
+  }
   pendingVersion = v;
   if (pending() && key.key == 27) {
     reset();
@@ -587,6 +640,7 @@ std::optional<Id> Keymap::press(std::string_view context, Stroke key, Tick now) 
     reset();
     if (!retry)
       return {};
+    restarted = true;
   }
 }
 Rect AnchorOptions::place(float x, float y, float w, float h, Rect area, Rect parent) const {
@@ -734,9 +788,7 @@ Inspector inspect(const Scene& scene, float x, float y) {
   Inspector result;
   result.hit = scene.hit(x, y);
   for (Id key = result.hit; key;) {
-    auto it = std::find_if(scene.nodes.begin(), scene.nodes.end(), [&](auto& n) {
-      return n.id == key;
-    });
+    auto it = detail::find_control(scene.nodes, key);
     if (it == scene.nodes.end() || result.path.size() >= scene.nodes.size())
       throw std::logic_error("invalid scene ancestry");
     if (key == result.hit) {

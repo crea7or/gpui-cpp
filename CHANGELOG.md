@@ -9,6 +9,72 @@ The public API, binary layout and serialized data formats may change.
 This release replaces the earlier v0.0.1 preview. Rebuild from a clean prefix,
 including any custom text systems. The two builds are not binary compatible.
 
+### Changes in this preview
+
+- Bound default decoded image and pinned layout retention. Explicit image budgets and `ImageCache::retain_all()` preserve caller-controlled retention. Layout handles survive eviction, though a later lookup may create a new layout.
+- Share the Windows SVG icon budget across variable working sets, reclaim oversized shortcut indexes and bound zoom metrics. Raster eviction follows insertion order instead of numeric key order.
+- Add the optional Windows `cache_cost` benchmark for CPU, D3D11 hardware and WARP.
+
+- Replay text from interrupted key sequences, match grouped shortcut contexts
+  and deliver the Windows modifier on events the OS forwards to the app.
+- Preserve a nearby list anchor after deletion. Include fixed tracks and gaps
+  in intrinsic grid widths and pass allocated height to nested flex containers.
+- Use the requested native edit font size, support LF and CRLF, and place the
+  caret at the end on first focus. Apply title-bar appearance before showing
+  a window and retry brief clipboard contention.
+- Schedule animation and inertial scrolling against the current display rate.
+  Keep live atlas tiles on overflow, support 4K images and allow SVG references
+  to local geometry. Rebuild consumers after the appended Event field.
+- Use iterative intrinsic sizing, arrangement, bounds validation and painting.
+  Layout no longer rejects paths deeper than 96 levels.
+- Keep stack checks active with Windows Clang AddressSanitizer during C++
+  exception handling.
+- Enable AddressSanitizer with the GNU-style Clang and GCC drivers.
+
+- Route input, focus, actions, tooltips and accessibility to the interactive
+  control when a decorative label shares its ID. Position IME candidates at
+  the active end of a backwards selection. Custom editors can use
+  `TextClient::select_with_anchor`, `selection_anchor` and `selection_head`.
+- Use `TextSystem::checked_shape` or `checked_shape_styled` when a layout is
+  required. Both throw `std::logic_error` if a provider returns no layout.
+- Preserve nested cache entries when a loader publishes its own key. The outer
+  image, sprite, layout, text frame or raster request throws `std::logic_error`.
+- Schedule observer notifications even if an in-place global or entity update
+  throws. The original exception still propagates.
+- Keep late scene invalidations and fractional scroll anchors across frames.
+- Preserve the previous layout on a failed text resize and track the active end
+  of keyboard selections through undo and composition.
+- Notify observers when clearing globals.
+- `flex_basis`, `flex_1`, `flex_auto`, `flex_initial` and `flex_none` set the new
+  `Layout::flexBasis` and leave the width alone. The basis is a height in a
+  column. Code that read `style.width` after these calls must read `flexBasis`.
+- Share row space from the flex bases, so `flex_1` children are equally wide unless
+  one needs more for its minimum width.
+- Deliver dropped files to the element under the drop.
+- Draw inner shadows on square, opaque elements with the software renderer.
+- Highlights and font overrides without a size keep the size of their text.
+  Their runs have `size` 0, which custom text systems must treat as the
+  requested size.
+- Apply weight, style and every Direct2D color to SVG text. Text with
+  `fill="none"` is skipped.
+- Notify observers of changes made before an application update throws, on the
+  next pump.
+- Resolve percentage widths of absolutely positioned children in `Layout`,
+  accept distant clip rectangles and packed P1 bitmaps, and keep the reads of
+  nested views when their parent is reused from a `SceneCache`.
+- Size the GPU caches for labels, large text and images from the content on
+  screen instead of fixed limits. Dense text in 4K and larger windows no longer
+  repeats its layout on every frame. Hidden content is kept for about one window
+  and then released. Images use at most half of the graphics memory that is
+  available to the process.
+- Destroy a `Timer` callback as soon as the timer is cancelled, restarted or
+  destroyed. Reclaim ended `on_release` subscriptions while the entity lives.
+- Limit the memory of atlas tiles that do not fit on the page with
+  `SpriteAtlas::set_overflow_limit`. There is no limit by default.
+- Store only the changed text for each undo and redo step in `TextClient`.
+- Existing source calls remain compatible. Rebuild the library and its
+  consumers together because private fields in public classes changed.
+
 ### Rendering and interaction
 
 - Invalidate cached views when a secondary entity changes or expires.

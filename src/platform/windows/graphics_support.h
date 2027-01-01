@@ -22,7 +22,6 @@ inline constexpr auto editLineHeight = 19;
 inline constexpr auto utf8ScalarBytes = 4;
 inline constexpr auto dropInset = 16;
 inline constexpr auto labelInset = 12;
-inline constexpr auto labelLimit = 8192;
 inline constexpr auto firstPrintable = 32;
 inline constexpr auto candidateLists = 32;
 inline constexpr auto editorHorizontalPadding = 12;
@@ -39,10 +38,10 @@ inline constexpr auto maxCaptureEdge = 16384;
 }  // namespace hostMetrics
 inline constexpr uint32_t defaultTextColor = 0xf3f7fb;
 inline constexpr uint32_t probeBackground = 0x226688;
-inline constexpr size_t spriteByteBudget = 16 * 1024 * 1024;
-inline constexpr size_t largeLabelBudget = 16 * 1024 * 1024;
-inline constexpr size_t atlasPageLimit = 8;
-inline constexpr unsigned spriteCountLimit = 128;
+// Render caches always keep what the current frame draws. These are the least
+// amounts of hidden content they keep for reuse. Larger windows keep more.
+inline constexpr size_t reserveBytes = 16 * 1024 * 1024;
+inline constexpr size_t reservePages = 8, reserveLabels = 8192, reserveSprites = 128;
 inline constexpr float unboundedTextHeight = 1e7f;
 inline constexpr unsigned maxScalar = 0x10ffff, highStart = 0xd800, lowStart = 0xdc00, lowEnd = 0xdfff,
                           supplementaryStart = 0x10000;

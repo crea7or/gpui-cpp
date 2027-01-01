@@ -79,6 +79,40 @@ void dependencies() {
   auto count = children;
   require(renderBoth() == "5252" && children == count + 2, "manual invalidation");
 }
+void late_invalidation() {
+  SceneCache cache;
+  SceneCache::Context context;
+  context.model = 7;
+  int version = 1, paints = 0;
+  auto draw = [&](Id mount, bool invalidateDuringPaint = false) {
+    auto scene = cache.draw(mount, context, [&](Scene& out, auto&) {
+      ++paints;
+      out.add({1, {0, 0, 5, 5}, std::to_string(version), Role::label});
+      if (invalidateDuringPaint)
+        cache.invalidate(context.model);
+    });
+    return scene.nodes.front().text;
+  };
+  draw(1);
+  draw(2);
+  cache.commit();
+  require(draw(1) == "1" && paints == 2, "reuse first mount");
+  ++version;
+  cache.invalidate(context.model);
+  require(draw(2) == "2", "second mount sees update immediately");
+  cache.commit();
+  require(draw(1) == "2" && draw(2) == "2" && paints == 4, "refresh only the stale mount");
+  cache.commit();
+  cache.invalidate(context.model);
+  draw(1, true);
+  cache.commit();
+  ++version;
+  require(draw(1) == "3", "invalidation during paint survives commit");
+  cache.abandon();
+  require(draw(1) == "3" && paints == 7, "abandoned refresh remains invalidated");
+  cache.commit();
+  require(draw(1) == "3" && paints == 7, "reuse after successful refresh");
+}
 void snapshot_reuse() {
   SceneCache cache;
   Scene scratch;
@@ -125,6 +159,7 @@ void indexed_frame() {
 }  // namespace
 int main() {
   dependencies();
+  late_invalidation();
   indexed_frame();
   snapshot_reuse();
   Frame frame;

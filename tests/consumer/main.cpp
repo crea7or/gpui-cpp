@@ -2,6 +2,7 @@
 #include <gpui/collections.h>
 #include <gpui/elements.h>
 #include <gpui/styled.h>
+#include <gpui/text.h>
 #include <gpui/ui.h>
 
 #include <array>
@@ -93,6 +94,12 @@ int main() {
   handle.shutdown();
   if (std::get<0>(weak.try_read([](const gpui::App&) {})) != gpui::AppAccessError::closed)
     return 8;
+  gpui::NoopTextSystem text;
+  gpui::TextClient input(text, 80, "abc");
+  input.select_with_anchor(2, 1);
+  if (input.selection_head() != 1 || input.selection_anchor() != 2 ||
+      text.checked_shape(input.text(), 80, false)->original_text() != "abc")
+    return 10;
   gpui::Scene scene;
   scene.add({1, {0, 0, 20, 20}, "ok"});
   const auto* source = scene.nodes.front().source_location().file_name();

@@ -1085,7 +1085,14 @@ struct OpenBoard {
   OpenBoard& operator=(const OpenBoard&) = delete;
   OpenBoard(OpenBoard&&) = delete;
   OpenBoard& operator=(OpenBoard&&) = delete;
-  explicit OpenBoard(HWND hwnd) { require(OpenClipboard(hwnd) != 0, "clipboard busy"); }
+  explicit OpenBoard(HWND hwnd) {
+    for (DWORD delay : {1u, 2u, 4u, 8u, 16u, 32u}) {
+      if (OpenClipboard(hwnd))
+        return;
+      Sleep(delay);
+    }
+    require(OpenClipboard(hwnd) != 0, "clipboard busy");
+  }
   ~OpenBoard() { CloseClipboard(); }
 };
 struct Locked {
